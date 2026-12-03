@@ -1,0 +1,375 @@
+{% extends "base.html" %}
+{% block title %}{{ guild.name }} • dashboard{% endblock %}
+
+{% macro chan(name, selected, channels, empty="— geen —") -%}
+<select name="{{ name }}">
+  <option value="">{{ empty }}</option>
+  {% for c in channels %}<option value="{{ c.id }}" {% if selected == c.id %}selected{% endif %}>#{{ c.name }}</option>{% endfor %}
+</select>
+{%- endmacro %}
+
+{% macro cat(name, selected) -%}
+<select name="{{ name }}">
+  <option value="">— geen —</option>
+  {% for c in categories %}<option value="{{ c.id }}" {% if selected == c.id %}selected{% endif %}>{{ c.name }}</option>{% endfor %}
+</select>
+{%- endmacro %}
+
+{% macro role(name, selected, empty="— geen —") -%}
+<select name="{{ name }}">
+  <option value="">{{ empty }}</option>
+  {% for r in roles %}<option value="{{ r.id }}" {% if selected == r.id %}selected{% endif %}>@{{ r.name }}</option>{% endfor %}
+</select>
+{%- endmacro %}
+
+{% macro multi(name, selected, items, prefix="") -%}
+<select name="{{ name }}" multiple>
+  {% for x in items %}<option value="{{ x.id }}" {% if x.id in selected %}selected{% endif %}>{{ prefix }}{{ x.name }}</option>{% endfor %}
+</select>
+<div class="hint">Ctrl/Cmd + klik om meerdere te kiezen.</div>
+{%- endmacro %}
+
+{% macro toggle(name, checked, title, desc="") -%}
+<div class="toggle">
+  <div><div class="t">{{ title }}</div>{% if desc %}<div class="d">{{ desc }}</div>{% endif %}</div>
+  <label class="switch"><input type="checkbox" name="{{ name }}" {% if checked %}checked{% endif %}><span></span></label>
+</div>
+{%- endmacro %}
+
+{% macro action(name, label, cls="btn") -%}
+<form method="post" action="/servers/{{ guild.id }}/{{ section }}/action/{{ name }}" style="display:inline-flex;gap:8px;align-items:center">
+  <input type="hidden" name="csrf" value="{{ csrf }}">{% if caller is defined %}{{ caller() }}{% endif %}
+  <button class="{{ cls }}">{{ label }}</button>
+</form>
+{%- endmacro %}
+
+{% block body %}
+<div class="layout">
+  <aside class="sidebar">
+    <div class="ghead">
+      <div class="gicon">{% if icon %}<img src="{{ icon }}" alt="">{% else %}{{ guild.name[:2] }}{% endif %}</div>
+      <div class="gname">{{ guild.name }}<small>{{ guild.member_count }} leden</small></div>
+    </div>
+    {% for key, label, emoji in sections %}
+      <a class="item {% if key == section %}active{% endif %}" href="/servers/{{ guild.id }}/{{ key }}">{{ emoji }} {{ label }}</a>
+    {% endfor %}
+  </aside>
+
+  <main class="content">
+    {% if flash %}<div class="flash {{ 'ok' if flash.ok else 'bad' }}">{{ flash.msg }}</div>{% endif %}
+
+    {# ===================== OVERZICHT ===================== #}
+    {% if section == "overview" %}
+      <h1>Overzicht</h1><p class="sub">Live status van {{ guild.name }}</p>
+      <div class="stats">
+        {% for k, v in stats.items() %}<div class="stat"><b>{{ v }}</b><span>{{ k }}</span></div>{% endfor %}
+      </div>
+      <div class="card">
+        <h2>Modules</h2>
+        <table>
+          {% for name, on in modules %}
+          <tr><td>{{ name }}</td><td style="text-align:right"><span class="pill {{ 'on' if on else 'off' }}">{{ 'aan' if on else 'uit' }}</span></td></tr>
+          {% endfor %}
+        </table>
+      </div>
+      <div class="card"><h2>Prefix</h2><p>Gebruik <code>{{ data.prefix }}help</code> in Discord voor alle commands.</p></div>
+
+    {# ===================== ALGEMEEN ===================== #}
+    {% elif section == "general" %}
+      <h1>Algemeen</h1><p class="sub">Basisinstellingen</p>
+      <form method="post"><input type="hidden" name="csrf" value="{{ csrf }}">
+        <div class="card">
+          <div class="row">
+            <div class="field"><label>Prefix</label><input type="text" name="prefix" value="{{ data.prefix }}" maxlength="5"></div>
+            <div class="field"><label>Mod-log kanaal</label>{{ chan("modlog_channel", data.modlog_channel, text_channels) }}</div>
+          </div>
+          <div class="field"><label>Giveaway manager rol</label>{{ role("giveaway_manager", data.giveaway.manager_role) }}
+            <div class="hint">Mensen met deze rol mogen giveaways starten zonder Manage Server.</div></div>
+        </div>
+        <div class="savebar"><button class="btn primary">Opslaan</button></div>
+      </form>
+
+    {# ===================== VERIFY ===================== #}
+    {% elif section == "verify" %}
+      {% set v = data.verify %}
+      <h1>Verificatie</h1><p class="sub">Je eigen verify systeem</p>
+      <form method="post"><input type="hidden" name="csrf" value="{{ csrf }}">
+        <div class="card">{{ toggle("enabled", v.enabled, "Verificatie aan", "Nieuwe leden moeten zich verifiëren") }}</div>
+        <div class="card">
+          <h2>Instellingen</h2>
+          <div class="row">
+            <div class="field"><label>Modus</label>
+              <select name="mode">
+                {% for m, l in [("reaction","✅ Reactie"),("button","Knop"),("captcha","Captcha (afbeelding)"),("math","Rekensom")] %}
+                <option value="{{ m }}" {% if v.mode == m %}selected{% endif %}>{{ l }}</option>{% endfor %}
+              </select></div>
+            <div class="field"><label>Verify kanaal</label>{{ chan("channel", v.channel, text_channels) }}</div>
+            <div class="field"><label>Rol na verificatie</label>{{ role("role", v.role) }}</div>
+            <div class="field"><label>Unverified rol (bij joinen)</label>{{ role("unverified_role", v.unverified_role) }}</div>
+            <div class="field"><label>Log kanaal</label>{{ chan("log_channel", v.log_channel, text_channels) }}</div>
+            <div class="field"><label>Min. account leeftijd (dagen)</label><input type="number" min="0" name="min_account_age_days" value="{{ v.min_account_age_days }}"></div>
+          </div>
+        </div>
+        <div class="card">
+          <h2>Bericht</h2>
+          <div class="row">
+            <div class="field"><label>Titel</label><input type="text" name="title" value="{{ v.title }}"></div>
+            <div class="field"><label>Kleur</label><input type="text" name="color" value="{{ v.color }}"></div>
+          </div>
+          <div class="field"><label>Beschrijving</label><textarea name="description">{{ v.description }}</textarea></div>
+          <div class="row">
+            <div class="field"><label>Knoptekst (knop/captcha/math)</label><input type="text" name="button_label" value="{{ v.button_label }}"></div>
+            <div class="field"><label>DM na verificatie</label><input type="text" name="welcome_dm" value="{{ v.welcome_dm }}" placeholder="Welkom {user} in {server}!"></div>
+          </div>
+        </div>
+        <div class="savebar"><button class="btn primary">Opslaan</button></div>
+      </form>
+      <div class="card"><h2>Paneel</h2><p class="hint">Sla eerst op, stuur daarna het paneel naar het verify kanaal.</p>{{ action("verify_panel", "Paneel versturen", "btn primary") }}</div>
+
+    {# ===================== TICKETS ===================== #}
+    {% elif section == "tickets" %}
+      {% set t = data.tickets %}
+      <h1>Tickets</h1><p class="sub">Ticket systeem instellen</p>
+      <form method="post"><input type="hidden" name="csrf" value="{{ csrf }}">
+        <div class="card">
+          <div class="row">
+            <div class="field"><label>Categorie voor tickets</label>{{ cat("category", t.category) }}</div>
+            <div class="field"><label>Transcript log kanaal</label>{{ chan("log_channel", t.log_channel, text_channels) }}</div>
+            <div class="field"><label>Support rollen</label>{{ multi("support_roles", t.support_roles, roles, "@") }}</div>
+            <div class="field"><label>Max open tickets per persoon</label><input type="number" min="1" name="max_open" value="{{ t.max_open }}"></div>
+          </div>
+        </div>
+        <div class="card">
+          <h2>Teksten</h2>
+          <div class="field"><label>Paneel titel</label><input type="text" name="panel_title" value="{{ t.panel_title }}"></div>
+          <div class="field"><label>Paneel beschrijving</label><textarea name="panel_description">{{ t.panel_description }}</textarea></div>
+          <div class="field"><label>Welkomstbericht in ticket ({user})</label><textarea name="welcome_message">{{ t.welcome_message }}</textarea></div>
+          <div class="field"><label>Onderwerpen (één per regel: Naam | beschrijving)</label>
+            <textarea name="topics">{% for tp in t.topics %}{{ tp.name }} | {{ tp.description }}
+{% endfor %}</textarea></div>
+        </div>
+        <div class="savebar"><button class="btn primary">Opslaan</button></div>
+      </form>
+      <div class="card"><h2>Paneel versturen</h2>
+        {% call action("ticket_panel", "Versturen", "btn primary") %}<span style="width:260px">{{ chan("channel", none, text_channels, "Kies kanaal") }}</span>{% endcall %}
+      </div>
+      <div class="card"><h2>Open tickets ({{ open_tickets|length }})</h2>
+        <table><tr><th>Kanaal</th><th>Eigenaar</th><th>Onderwerp</th><th>Geclaimd</th></tr>
+        {% for tk in open_tickets %}<tr><td>#{{ guild.get_channel(tk.channel_id).name if guild.get_channel(tk.channel_id) else tk.channel_id }}</td><td>{{ user_name(tk.owner_id) }}</td><td>{{ tk.topic or "-" }}</td><td>{{ user_name(tk.claimed_by) if tk.claimed_by else "-" }}</td></tr>
+        {% else %}<tr><td colspan="4" class="hint">Geen open tickets</td></tr>{% endfor %}</table>
+      </div>
+
+    {# ===================== ANTINUKE ===================== #}
+    {% elif section == "antinuke" %}
+      {% set a = data.antinuke %}
+      <h1>AntiNuke</h1><p class="sub">Bescherming tegen nukes en raids</p>
+      {% if not protected_ok %}
+        <div class="card"><p>🔒 Alleen de server eigenaar en antinuke admins kunnen dit bekijken en wijzigen.</p></div>
+      {% else %}
+      <form method="post"><input type="hidden" name="csrf" value="{{ csrf }}">
+        <div class="card">
+          {{ toggle("enabled", a.enabled, "AntiNuke aan", "Zet de bot-rol helemaal bovenaan en geef hem Administrator") }}
+          {{ toggle("bot_add", a.bot_add, "Bots blokkeren", "Niet-gewhiteliste mensen die een bot toevoegen worden gestraft") }}
+          {{ toggle("vanity", a.vanity, "Vanity bescherming", "Vanity URL wijzigen wordt teruggedraaid") }}
+          {{ toggle("dangerous_role_grant", a.dangerous_role_grant, "Gevaarlijke rollen", "Rollen met admin/ban/kick-permissies geven of maken wordt teruggedraaid") }}
+          {{ toggle("revert", a.revert, "Acties terugdraaien", "Bans opheffen, kanalen/rollen herstellen, webhooks verwijderen") }}
+        </div>
+        <div class="card">
+          <h2>Straf & venster</h2>
+          <div class="row3">
+            <div class="field"><label>Straf</label><select name="punishment">{% for p in ["strip","kick","ban"] %}<option {% if a.punishment == p %}selected{% endif %}>{{ p }}</option>{% endfor %}</select></div>
+            <div class="field"><label>Tijdvenster (sec)</label><input type="number" name="window" value="{{ a.window }}"></div>
+            <div class="field"><label>Log kanaal</label>{{ chan("log_channel", a.log_channel, text_channels, "DM eigenaar") }}</div>
+          </div>
+        </div>
+        <div class="card">
+          <h2>Drempels (aantal acties binnen het venster, leeg = uit)</h2>
+          <div class="row3">
+            {% for key, label in actions.items() %}
+            <div class="field"><label>{{ label }}</label><input type="number" min="0" name="th_{{ key }}" value="{{ a.thresholds.get(key, '') }}"></div>
+            {% endfor %}
+          </div>
+        </div>
+        <div class="card">
+          <h2>Vertrouwde mensen</h2>
+          <div class="field"><label>Whitelist (user/bot IDs, gescheiden door spatie)</label><textarea name="whitelist">{{ a.whitelist|join(' ') }}</textarea>
+            <div class="hint">{% for u in a.whitelist %}{{ user_name(u) }}{% if not loop.last %}, {% endif %}{% endfor %}</div></div>
+          <div class="field"><label>Antinuke admins (alleen eigenaar kan wijzigen)</label><textarea name="admins" {% if not is_owner %}disabled{% endif %}>{{ a.admins|join(' ') }}</textarea>
+            <div class="hint">{% for u in a.admins %}{{ user_name(u) }}{% if not loop.last %}, {% endif %}{% endfor %}</div></div>
+        </div>
+        <div class="savebar"><button class="btn primary">Opslaan</button></div>
+      </form>
+      {% endif %}
+
+    {# ===================== ROL LIMIETEN ===================== #}
+    {% elif section == "rolelimits" %}
+      <h1>Rol limieten</h1><p class="sub">Limiteer wat een rol mag doen, ook als die rol <b>Administrator</b> heeft. Discord laat geen echte blokkade toe, dus de bot draait het terug en straft direct.</p>
+      {% if not protected_ok %}
+        <div class="card"><p>🔒 Alleen de server eigenaar en antinuke admins.</p></div>
+      {% else %}
+      {% for rid, cfg in data.role_limits.items() %}
+      <form method="post" class="card"><input type="hidden" name="csrf" value="{{ csrf }}"><input type="hidden" name="role_id" value="{{ rid }}">
+        <h2>@{{ role_name(rid) }}</h2>
+        <div class="limits-grid">
+          <div class="h">Actie</div><div class="h">Max per uur</div><div class="h">Blokkeren</div>
+          {% for key, label in actions.items() %}
+            <div>{{ label }}</div>
+            <input type="number" min="0" name="lim_{{ key }}" value="{{ cfg.limits.get(key, '') }}">
+            <label class="switch"><input type="checkbox" name="blk_{{ key }}" {% if key in cfg.blocked %}checked{% endif %}><span></span></label>
+          {% endfor %}
+        </div>
+        <div class="inline" style="margin-top:16px;justify-content:flex-end">
+          <button class="btn danger" name="delete" value="1">Verwijderen</button>
+          <button class="btn primary">Opslaan</button>
+        </div>
+      </form>
+      {% endfor %}
+      <form method="post" class="card"><input type="hidden" name="csrf" value="{{ csrf }}">
+        <h2>Rol toevoegen</h2>
+        <div class="inline">
+          <div class="field"><label>Rol</label>{{ role("role_id", none, "Kies een rol") }}</div>
+          <div class="field"><label>Straf bij overtreding (alle rollen)</label><select name="punishment">{% for p in ["strip","kick","ban"] %}<option {% if data.role_limit_punishment == p %}selected{% endif %}>{{ p }}</option>{% endfor %}</select></div>
+          <button class="btn primary">Toevoegen</button>
+        </div>
+        <p class="hint">Na het toevoegen kun je per actie een maximum per uur instellen of de actie volledig blokkeren.</p>
+      </form>
+      {% endif %}
+
+    {# ===================== STAFF ===================== #}
+    {% elif section == "staff" %}
+      {% set st = data.staff %}
+      <h1>Staff levels</h1><p class="sub">Automatisch promoveren bij activiteit, demoveren bij inactiviteit</p>
+      <form method="post"><input type="hidden" name="csrf" value="{{ csrf }}">
+        <div class="card">
+          {{ toggle("enabled", st.enabled, "Staff level systeem aan") }}
+          {{ toggle("demote_lowest_removes", st.demote_lowest_removes, "Laagste rang demotie haalt staff rol weg", "Anders blijft iemand op de laagste rang staan") }}
+        </div>
+        <div class="card">
+          <h2>Ladder (1 = laagste rang)</h2>
+          <div class="row">
+            {% for i in range(1, 11) %}
+            <div class="field"><label>Rang {{ i }}</label>{{ role("rank_" ~ i, st.ranks[i-1] if st.ranks|length >= i else none) }}</div>
+            {% endfor %}
+          </div>
+        </div>
+        <div class="card">
+          <h2>Regels</h2>
+          <div class="row3">
+            <div class="field"><label>Punten voor promotie</label><input type="number" name="promote_points" value="{{ st.promote_points }}"></div>
+            <div class="field"><label>Minimum (anders demotie)</label><input type="number" name="demote_points" value="{{ st.demote_points }}"></div>
+            <div class="field"><label>Inactief na (dagen)</label><input type="number" name="inactive_days" value="{{ st.inactive_days }}"></div>
+            <div class="field"><label>Periode (dagen)</label><input type="number" name="period_days" value="{{ st.period_days }}"></div>
+            <div class="field"><label>Punten per bericht</label><input type="number" name="message_points" value="{{ st.message_points }}"></div>
+            <div class="field"><label>Bericht cooldown (sec)</label><input type="number" name="message_cooldown" value="{{ st.message_cooldown }}"></div>
+            <div class="field"><label>Punten per voice minuut</label><input type="number" name="voice_points_per_minute" value="{{ st.voice_points_per_minute }}"></div>
+            <div class="field"><label>Log kanaal</label>{{ chan("log_channel", st.log_channel, text_channels) }}</div>
+          </div>
+          <div class="field"><label>Uitgezonderd (user IDs)</label><input type="text" name="exempt" value="{{ st.exempt|join(' ') }}"></div>
+        </div>
+        <div class="savebar"><button class="btn primary">Opslaan</button></div>
+      </form>
+      <div class="card">
+        <h2>Leaderboard deze periode</h2>
+        {% if st.last_evaluation %}<p class="hint">Volgende evaluatie: {{ (st.last_evaluation + st.period_days * 86400)|dt }}</p>{% endif %}
+        <table><tr><th>#</th><th>Staff</th><th>Rang</th><th>Punten</th><th>Berichten</th><th>Voice</th></tr>
+        {% for r in leaderboard %}
+          {% set idx = rank_of(r.user_id) %}
+          <tr><td>{{ loop.index }}</td><td>{{ user_name(r.user_id) }}</td><td>{{ role_name(st.ranks[idx]) if idx >= 0 else "-" }}</td>
+          <td><b>{{ r.points }}</b> / {{ st.promote_points }}</td><td>{{ r.messages }}</td><td>{{ (r.voice_seconds // 60) }} min</td></tr>
+        {% else %}<tr><td colspan="6" class="hint">Nog geen activiteit</td></tr>{% endfor %}
+        </table>
+        <div style="margin-top:14px">{{ action("staff_evaluate", "Periode nu afsluiten & evalueren", "btn danger") }}</div>
+      </div>
+
+    {# ===================== GIVEAWAYS ===================== #}
+    {% elif section == "giveaways" %}
+      <h1>Giveaways</h1><p class="sub">Meedoen gaat met 🎉</p>
+      <form method="post" action="/servers/{{ guild.id }}/giveaways/action/giveaway_start" class="card"><input type="hidden" name="csrf" value="{{ csrf }}">
+        <h2>Nieuwe giveaway</h2>
+        <div class="row">
+          <div class="field"><label>Prijs</label><input type="text" name="prize" placeholder="3x nitro"></div>
+          <div class="field"><label>Kanaal</label>{{ chan("channel", none, text_channels, "Kies kanaal") }}</div>
+          <div class="field"><label>Duur</label><input type="text" name="duration" placeholder="1d, 12h, 30m"></div>
+          <div class="field"><label>Winnaars</label><input type="number" name="winners" value="1" min="1" max="50"></div>
+          <div class="field"><label>Vereiste rol (optioneel)</label>{{ role("required_role", none) }}</div>
+        </div>
+        <button class="btn primary">Starten 🎉</button>
+      </form>
+      <div class="card"><h2>Recente giveaways</h2>
+        <table><tr><th>Prijs</th><th>Status</th><th>Winnaars</th><th></th></tr>
+        {% for gw in giveaways %}
+          <tr><td>{{ gw.prize }}</td>
+          <td>{% if gw.ended %}<span class="pill off">afgelopen</span>{% else %}<span class="pill on">actief</span> nog {{ ((gw.ends_at - now) // 60) }} min{% endif %}</td>
+          <td>{% for w in json.loads(gw.winner_ids or "[]") %}{{ user_name(w) }}{% if not loop.last %}, {% endif %}{% else %}-{% endfor %}</td>
+          <td style="text-align:right">
+            {% if gw.ended %}{% call action("giveaway_reroll", "Reroll", "btn small") %}<input type="hidden" name="message_id" value="{{ gw.message_id }}">{% endcall %}
+            {% else %}{% call action("giveaway_end", "Nu beëindigen", "btn small") %}<input type="hidden" name="message_id" value="{{ gw.message_id }}">{% endcall %}{% endif %}
+          </td></tr>
+        {% else %}<tr><td colspan="4" class="hint">Nog geen giveaways</td></tr>{% endfor %}
+        </table>
+      </div>
+
+    {# ===================== VOICEMASTER ===================== #}
+    {% elif section == "voicemaster" %}
+      {% set vm = data.voicemaster %}
+      <h1>VoiceMaster</h1><p class="sub">Join-to-create voice kanalen</p>
+      <div class="card">
+        <h2>Status</h2>
+        {% if vm.join_channel %}
+          <p>Join kanaal: <b>{{ guild.get_channel(vm.join_channel).name if guild.get_channel(vm.join_channel) else "verwijderd" }}</b> •
+          Interface: <b>#{{ guild.get_channel(vm.interface_channel).name if guild.get_channel(vm.interface_channel) else "verwijderd" }}</b></p>
+        {% else %}<p>Nog niet ingesteld.</p>{% endif %}
+        {{ action("vm_setup", "Kanalen automatisch aanmaken", "btn primary") }}
+      </div>
+      <form method="post" class="card"><input type="hidden" name="csrf" value="{{ csrf }}">
+        <h2>Standaard</h2>
+        <div class="row">
+          <div class="field"><label>Kanaalnaam ({user})</label><input type="text" name="default_name" value="{{ vm.default_name }}"></div>
+          <div class="field"><label>Gebruikerslimiet (0 = geen)</label><input type="number" name="default_limit" value="{{ vm.default_limit }}"></div>
+        </div>
+        <button class="btn primary">Opslaan</button>
+      </form>
+      <div class="card"><h2>Interface opnieuw versturen</h2>
+        {% call action("vm_interface", "Versturen", "btn") %}<span style="width:260px">{{ chan("channel", vm.interface_channel, text_channels, "Kies kanaal") }}</span>{% endcall %}
+      </div>
+
+    {# ===================== SOCIALS ===================== #}
+    {% elif section == "social" %}
+      {% set so = data.social %}
+      <h1>Socials</h1><p class="sub">TikTok, Instagram, YouTube Shorts, X en Reddit video's automatisch reposten</p>
+      <form method="post"><input type="hidden" name="csrf" value="{{ csrf }}">
+        <div class="card">
+          {{ toggle("reposter", so.reposter, "Reposter aan", "Gedeelde links worden als video in de chat gezet") }}
+          {{ toggle("delete_original", so.delete_original, "Origineel bericht verwijderen", "Alleen als het bericht alleen uit de link bestaat") }}
+        </div>
+        <div class="card"><div class="field"><label>Alleen in deze kanalen (leeg = overal)</label>{{ multi("channels", so.channels, text_channels, "#") }}</div></div>
+        <div class="savebar"><button class="btn primary">Opslaan</button></div>
+      </form>
+      <div class="card"><h2>Profiel commands</h2>
+        <p><code>{{ data.prefix }}snap naam</code> <code>{{ data.prefix }}tiktok naam</code> <code>{{ data.prefix }}ig naam</code> <code>{{ data.prefix }}yt naam</code></p></div>
+
+    {# ===================== AI ===================== #}
+    {% elif section == "ai" %}
+      {% set ai = data.ai %}
+      <h1>AI & Whisper</h1><p class="sub">Laat de bot vragen beantwoorden en meepraten in de stijl van je server</p>
+      <form method="post"><input type="hidden" name="csrf" value="{{ csrf }}">
+        <div class="card">
+          {{ toggle("enabled", ai.enabled, "AI chat aan", "Reageert bij een mention of reply, en op " ~ data.prefix ~ "ask") }}
+          {{ toggle("auto_transcribe", data.whisper.auto_transcribe, "Spraakberichten automatisch transcriberen", "Whisper zet elk spraakbericht om naar tekst") }}
+        </div>
+        <div class="card">
+          <div class="row">
+            <div class="field"><label>Kanalen waar hij vrij meepraat</label>{{ multi("channels", ai.channels, text_channels, "#") }}</div>
+            <div class="field"><label>Kans dat hij uit zichzelf reageert (%)</label><input type="number" min="0" max="100" name="chance" value="{{ ai.chance }}">
+              <div class="hint">Geldt alleen in de gekozen kanalen. In die kanalen reageert hij ook altijd als zijn naam valt.</div></div>
+          </div>
+          <div class="field"><label>Persona / extra regels</label><textarea name="persona" placeholder="Je bent chill, gebruikt af en toe straattaal en houdt van voetbal...">{{ ai.persona }}</textarea></div>
+          <div class="field"><label>Geleerde stijl (automatisch bijgewerkt, je mag het aanpassen)</label><textarea name="style_notes" style="min-height:160px">{{ ai.style_notes }}</textarea></div>
+        </div>
+        <div class="savebar"><button class="btn primary">Opslaan</button></div>
+      </form>
+      <div class="card"><h2>Nu leren</h2><p class="hint">De bot leest mee en werkt de stijl elke 150 berichten bij. Met deze knop doet hij dat nu meteen.</p>{{ action("ai_learn", "Stijl nu leren", "btn") }}</div>
+    {% endif %}
+  </main>
+</div>
+{% endblock %}

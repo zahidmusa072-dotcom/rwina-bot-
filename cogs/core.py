@@ -1,0 +1,192 @@
+import time
+
+import discord
+from discord.ext import commands
+
+from core import config
+from core.utils import embed, err, ok
+
+CATEGORY_NAMES = {
+    "Core": "⚙️ Algemeen",
+    "Moderation": "🔨 Moderatie",
+    "Verify": "✅ Verificatie",
+    "Tickets": "🎫 Tickets",
+    "Stats": "📊 Statistieken",
+    "Staff": "📈 Staff levels",
+    "Giveaways": "🎉 Giveaways",
+    "Social": "📱 Socials",
+    "AntiNuke": "🛡️ Anti-nuke & rol limieten",
+    "VoiceMaster": "🔊 VoiceMaster",
+    "Whisper": "🎙️ Whisper",
+    "AIChat": "🧠 AI chat",
+}
+
+
+class HelpSelect(discord.ui.Select):
+    def __init__(self, bot: commands.Bot, prefix: str, author_id: int):
+        self.bot = bot
+        self.prefix = prefix
+        self.author_id = author_id
+        options = [
+            discord.SelectOption(label=label.split(" ", 1)[1], value=cog, emoji=label.split(" ", 1)[0])
+            for cog, label in CATEGORY_NAMES.items()
+            if bot.get_cog(cog)
+        ]
+        super().__init__(placeholder="Kies een categorie…", options=options)
+
+    async def callback(self, interaction: discord.Interaction):
+        if interaction.user.id != self.author_id:
+            return await interaction.response.send_message("Dit menu is niet van jou.", ephemeral=True)
+        cog = self.bot.get_cog(self.values[0])
+        lines = []
+        for cmd in cog.walk_commands():
+            if cmd.hidden:
+                continue
+            desc = (cmd.help or cmd.short_doc or "").split("\n")[0]
+            lines.append(f"`{self.prefix}{cmd.qualified_name}` — {desc}")
+        e = embed("\n".join(lines) or "Geen commands.", title=CATEGORY_NAMES[self.values[0]])
+        e.set_footer(text=f"{len(lines)} commands • {self.prefix}help <command> voor details")
+        await interaction.response.edit_message(embed=e)
+
+
+class Core(commands.Cog):
+    """Algemene commands."""
+
+    def __init__(self, bot):
+        self.bot = bot
+        self.started = time.time()
+
+    @commands.command(name="help", aliases=["h", "commands"])
+    async def help_cmd(self, ctx: commands.Context, *, command: str = None):
+        """Toon alle commands of info over één command."""
+        prefix = ctx.clean_prefix
+        if command:
+            cmd = self.bot.get_command(command)
+            if not cmd or cmd.hidden:
+                return await ctx.send(embed=err(f"Command `{command}` niet gevonden."))
+            e = embed(cmd.help or "Geen beschrijving.", title=f"{prefix}{cmd.qualified_name}")
+            e.add_field(name="Gebruik", value=f"`{prefix}{cmd.qualified_name} {cmd.signature}`".strip(), inline=False)
+            if cmd.aliases:
+                e.add_field(name="Aliassen", value=", ".join(f"`{a}`" for a in cmd.aliases), inline=False)
+            if isinstance(cmd, commands.Group):
+                subs = "\n".join(
+                    f"`{prefix}{c.qualified_name} {c.signature}`".strip() + f" — {c.short_doc}" for c in cmd.commands
+                )
+                e.add_field(name="Subcommands", value=subs[:1024] or "-", inline=False)
+            return await ctx.send(embed=e)
+
+        e = embed(
+            f"Prefix: `{prefix}` • Kies hieronder een categorie.\n"
+            f"Gebruik `{prefix}help <command>` voor details.",
+            title=f"{self.bot.user.name} — help",
+        )
+        for cog, label in CATEGORY_NAMES.items():
+            c = self.bot.get_cog(cog)
+            if c:
+                count = len([x for x in c.walk_commands() if not x.hidden])
+                e.add_field(name=label, value=f"{count} commands", inline=True)
+        if config.DASHBOARD_ENABLED:
+            e.add_field(name="🌐 Dashboard", value=config.DASHBOARD_URL, inline=False)
+        e.set_thumbnail(url=self.bot.user.display_avatar.url)
+        view = discord.ui.View(timeout=120)
+        view.add_item(HelpSelect(self.bot, prefix, ctx.author.id))
+        await ctx.send(embed=e, view=view)
+
+    @commands.command()
+    async def ping(self, ctx):
+        """Toon de latency van de bot."""
+        await ctx.send(embed=embed(f"🏓 **{round(self.bot.latency * 1000)}ms**"))
+
+    @commands.command()
+    @commands.guild_only()
+    @commands.has_permissions(manage_guild=True)
+    async def prefix(self, ctx, new_prefix: str = None):
+        """Bekijk of wijzig de prefix."""
+        if not new_prefix:
+            s = await self.bot.db.get(ctx.guild.id)
+            return await ctx.send(embed=embed(f"Huidige prefix: `{s['prefix']}`"))
+        if len(new_prefix) > 5:
+            return await ctx.send(embed=err("Prefix mag maximaal 5 tekens zijn."))
+        await self.bot.db.update(ctx.guild.id, prefix=new_prefix)
+        await ctx.send(embed=ok(f"Prefix gewijzigd naar `{new_prefix}`"))
+
+    @commands.command()
+    @commands.guild_only()
+    @commands.has_permissions(manage_guild=True)
+    async def modlog(self, ctx, channel: discord.TextChannel = None):
+        """Stel het mod-log kanaal in (leeg = uitzetten)."""
+        await self.bot.db.update(ctx.guild.id, modlog_channel=channel.id if channel else None)
+        await ctx.send(embed=ok(f"Mod-log {'ingesteld op ' + channel.mention if channel else 'uitgezet'}."))
+
+    @commands.command()
+    async def dashboard(self, ctx):
+        """Link naar het web dashboard."""
+        await ctx.send(embed=embed(f"🌐 Beheer de bot via: {config.DASHBOARD_URL}"))
+
+    @commands.command(aliases=["bi", "about"])
+    async def botinfo(self, ctx):
+        """Informatie over de bot."""
+
+        e = embed(title=self.bot.user.name)
+        e.add_field(name="Servers", value=len(self.bot.guilds))
+        e.add_field(name="Gebruikers", value=sum(g.member_count or 0 for g in self.bot.guilds))
+        e.add_field(name="Uptime", value=f"<t:{int(self.started)}:R>")
+        e.add_field(name="Commands", value=len(self.bot.commands))
+        e.add_field(name="Latency", value=f"{round(self.bot.latency * 1000)}ms")
+        e.add_field(name="discord.py", value=discord.__version__)
+        e.set_thumbnail(url=self.bot.user.display_avatar.url)
+        await ctx.send(embed=e)
+
+    @commands.command(aliases=["si", "server"])
+    @commands.guild_only()
+    async def serverinfo(self, ctx):
+        """Informatie over de server."""
+        g = ctx.guild
+        e = embed(title=g.name)
+        e.set_thumbnail(url=g.icon.url if g.icon else None)
+        e.add_field(name="Eigenaar", value=f"<@{g.owner_id}>")
+        e.add_field(name="Leden", value=g.member_count)
+        e.add_field(name="Aangemaakt", value=discord.utils.format_dt(g.created_at, "R"))
+        e.add_field(name="Kanalen", value=f"{len(g.text_channels)} tekst • {len(g.voice_channels)} voice")
+        e.add_field(name="Rollen", value=len(g.roles))
+        e.add_field(name="Boosts", value=f"{g.premium_subscription_count} (level {g.premium_tier})")
+        e.set_footer(text=f"ID: {g.id}")
+        await ctx.send(embed=e)
+
+    @commands.command(aliases=["ui", "whois"])
+    @commands.guild_only()
+    async def userinfo(self, ctx, member: discord.Member = None):
+        """Informatie over een gebruiker."""
+        m = member or ctx.author
+        e = embed(title=str(m), color=m.color.value or config.COLOR)
+        e.set_thumbnail(url=m.display_avatar.url)
+        e.add_field(name="Account", value=discord.utils.format_dt(m.created_at, "R"))
+        e.add_field(name="Gejoined", value=discord.utils.format_dt(m.joined_at, "R") if m.joined_at else "?")
+        roles = [r.mention for r in reversed(m.roles) if r != ctx.guild.default_role]
+        e.add_field(name=f"Rollen ({len(roles)})", value=" ".join(roles[:20]) or "Geen", inline=False)
+        e.set_footer(text=f"ID: {m.id}")
+        await ctx.send(embed=e)
+
+    @commands.command(aliases=["av", "pfp"])
+    async def avatar(self, ctx, user: discord.User = None):
+        """Toon iemands avatar."""
+        u = user or ctx.author
+        e = embed(title=f"Avatar van {u}")
+        e.set_image(url=u.display_avatar.url)
+        await ctx.send(embed=e)
+
+    @commands.command(aliases=["mc"])
+    @commands.guild_only()
+    async def membercount(self, ctx):
+        """Aantal leden in de server."""
+        g = ctx.guild
+        humans = sum(1 for m in g.members if not m.bot)
+        e = embed(title="Leden")
+        e.add_field(name="Totaal", value=g.member_count)
+        e.add_field(name="Mensen", value=humans)
+        e.add_field(name="Bots", value=g.member_count - humans)
+        await ctx.send(embed=e)
+
+
+async def setup(bot):
+    await bot.add_cog(Core(bot))

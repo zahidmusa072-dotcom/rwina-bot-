@@ -1,0 +1,25 @@
+{% extends "base.html" %}
+{% block title %}Servers{% endblock %}
+{% block body %}
+<div class="container">
+  <h1>Kies een server</h1>
+  <p class="sub" style="color:var(--muted)">Je ziet servers waar je <b>Manage Server</b> hebt.</p>
+  <div class="grid">
+    {% for c in cards %}
+    <div class="server-card">
+      <div class="icon">{% if c.icon %}<img src="{{ c.icon }}" alt="">{% else %}{{ c.name[:2] }}{% endif %}</div>
+      <div class="name">{{ c.name }}</div>
+      {% if c.in %}
+        <div class="meta">{{ c.members }} leden</div>
+        <a class="btn primary" href="/servers/{{ c.id }}">Beheren</a>
+      {% else %}
+        <div class="meta">Bot zit hier nog niet in</div>
+        <a class="btn" href="{{ c.invite }}">Uitnodigen</a>
+      {% endif %}
+    </div>
+    {% else %}
+    <p>Geen servers gevonden waar je Manage Server hebt.</p>
+    {% endfor %}
+  </div>
+</div>
+{% endblock %}

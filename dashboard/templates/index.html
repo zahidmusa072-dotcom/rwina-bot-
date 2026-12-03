@@ -1,0 +1,28 @@
+{% extends "base.html" %}
+{% block body %}
+<section class="hero">
+  {% if bot %}<img src="{{ bot.display_avatar.url }}" alt="">{% endif %}
+  <h1>{{ bot.name if bot else "Bot" }}</h1>
+  <p>Moderatie, anti-nuke, verificatie, tickets, giveaways, VoiceMaster, staff levels, socials en een AI die meepraat. Alles in één bot, te beheren vanuit dit dashboard.</p>
+  <div class="actions">
+    <a class="btn primary" href="{{ invite }}">Toevoegen aan server</a>
+    <a class="btn" href="/servers">Dashboard openen</a>
+  </div>
+  <div class="statrow">
+    <div class="stat"><b>{{ stats.guilds }}</b><span>servers</span></div>
+    <div class="stat"><b>{{ stats.users }}</b><span>gebruikers</span></div>
+    <div class="stat"><b>{{ stats.commands }}</b><span>commands</span></div>
+  </div>
+</section>
+<section class="features">
+  <div class="feature"><h3>🛡️ AntiNuke</h3><p>Stopt raids en nukes direct, draait acties terug en limiteert zelfs administrators per rol.</p></div>
+  <div class="feature"><h3>✅ Verificatie</h3><p>Reactie, knop, captcha of rekensom, met je eigen teksten en een minimale accountleeftijd.</p></div>
+  <div class="feature"><h3>🎫 Tickets</h3><p>Paneel met onderwerpen, claimen en transcripts naar je logkanaal.</p></div>
+  <div class="feature"><h3>🔊 VoiceMaster</h3><p>Join-to-create kanalen met een knoppenpaneel: lock, ghost, claim en music mode.</p></div>
+  <div class="feature"><h3>📈 Staff levels</h3><p>Automatische promotie bij activiteit en demotie bij inactiviteit.</p></div>
+  <div class="feature"><h3>🎉 Giveaways</h3><p>Meedoen met 🎉, rolvereisten, reroll en automatisch einde.</p></div>
+  <div class="feature"><h3>📱 Socials</h3><p>TikTok/Instagram video's worden automatisch gerepost. Profielen bekijken met <code>,snap</code>, <code>,tiktok</code> en <code>,ig</code>.</p></div>
+  <div class="feature"><h3>🧠 AI &amp; Whisper</h3><p>Beantwoordt vragen, praat mee in de stijl van je server en zet spraakberichten om naar tekst.</p></div>
+</section>
+<footer>{{ dashboard_url }}</footer>
+{% endblock %}
