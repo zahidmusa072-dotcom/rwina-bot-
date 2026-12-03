@@ -39,6 +39,16 @@ Een token kan niemand anders voor je maken: die hoort bij **jouw** Discord-accou
    De bot print deze link ook in de console zodra hij opstart.
 5. Zet in je server de rol van de bot **helemaal bovenaan**. Anders kan anti-nuke admins niet straffen.
 
+## Snelste manier: op je eigen Windows pc
+
+1. Installeer Python via <https://www.python.org/downloads/>. Vink onderaan **"Add python.exe to PATH"** aan.
+2. Download deze bot als ZIP en pak hem uit (rechtermuisknop → **Alles uitpakken**).
+3. Dubbelklik op **`start.bat`**.
+4. De eerste keer vraagt hij je bot token en je Discord user ID. Plak ze (rechtermuisknop = plakken) en druk op Enter.
+5. Laat het zwarte venster open: zolang dat openstaat, is de bot online.
+
+Verkeerde token ingevuld? Verwijder het bestand `.env` en start `start.bat` opnieuw.
+
 ## 2. Installeren en starten
 
 Je hebt Python 3.11 of nieuwer nodig, plus `ffmpeg` (voor de video-reposter).

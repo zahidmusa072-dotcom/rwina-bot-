@@ -124,8 +124,16 @@ async def main():
         print("DISCORD_TOKEN ontbreekt. Kopieer .env.example naar .env en vul je token in.")
         sys.exit(1)
     bot = Bot()
-    async with bot:
-        await bot.start(config.TOKEN)
+    try:
+        async with bot:
+            await bot.start(config.TOKEN)
+    except discord.LoginFailure:
+        print("\n[FOUT] Je token klopt niet. Verwijder het bestand .env en start opnieuw met de juiste token.")
+    except discord.PrivilegedIntentsRequired:
+        print(
+            "\n[FOUT] Zet in de Discord Developer Portal bij 'Bot' deze 3 schakelaars aan en sla op:\n"
+            "  - Presence Intent\n  - Server Members Intent\n  - Message Content Intent"
+        )
 
 
 if __name__ == "__main__":
