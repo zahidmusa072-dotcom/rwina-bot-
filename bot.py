@@ -9,7 +9,7 @@ from discord.ext.commands.core import _CaseInsensitiveDict
 from core import config
 from core import ui
 from core.database import Database
-from core.utils import all_prefixes, err
+from core.utils import all_prefixes, err, scoped_prefixes, scoped_targets
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(name)s | %(message)s")
 log = logging.getLogger("bot")
@@ -35,7 +35,7 @@ async def get_prefix(bot: "Bot", message: discord.Message):
     if not message.guild:
         return commands.when_mentioned_or(config.DEFAULT_PREFIX)(bot, message)
     settings = await bot.db.get(message.guild.id)
-    return commands.when_mentioned_or(*all_prefixes(settings))(bot, message)
+    return commands.when_mentioned_or(*all_prefixes(settings), *scoped_prefixes(settings))(bot, message)
 
 
 class Bot(commands.Bot):
@@ -96,6 +96,39 @@ class Bot(commands.Bot):
         # eerst de cogs uitladen (cog_unload kan de database nog nodig hebben), daarna pas de db dicht
         await super().close()
         await self.db.close()
+
+    async def process_commands(self, message: discord.Message):
+        """Zoals normaal, maar een prefix die alleen voor bepaalde commands geldt (bv. "g" voor het casino)
+        start ook alleen die commands."""
+        if message.author.bot:
+            return
+        ctx = await self.get_context(message)
+        if ctx.guild and ctx.prefix and ctx.invoked_with:
+            settings = await self.db.get(ctx.guild.id)
+            targets = scoped_targets(settings, ctx.prefix)
+            if targets is not None:
+                cmd = self.resolve_scoped(ctx.invoked_with, ctx.command, targets)
+                if cmd is None:
+                    return  # deze prefix is niet voor dit command: negeren
+                ctx.command = cmd
+        await self.invoke(ctx)
+
+    def resolve_scoped(self, name: str, found, targets: set[str]):
+        """Zoek het command dat bij een scoped prefix hoort. targets = categorie- of commandnamen (kleine letters)."""
+        def allowed(c):
+            return c is not None and (
+                (c.cog_name or "").lower() in targets or c.root_parent and c.root_parent.name in targets or c.name in targets
+            )
+        if allowed(found):
+            return found
+        name = name.lower()
+        for cog_name, cog in self.cogs.items():  # korte aliassen van de categorie, bv. "s" = slots in het casino
+            if cog_name.lower() in targets and name in getattr(cog, "short_aliases", {}):
+                return self.get_command(cog.short_aliases[name])
+        for c in self.walk_commands():  # command met dezelfde naam binnen de toegestane categorie
+            if allowed(c) and c.parent is None and (c.name == name or name in c.aliases):
+                return c
+        return None
 
     async def on_command_error(self, ctx: commands.Context, error: commands.CommandError):
         if hasattr(ctx.command, "on_error"):

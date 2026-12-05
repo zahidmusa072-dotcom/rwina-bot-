@@ -27,6 +27,7 @@ SYMBOLS = {
 }
 DECIDE_SECONDS = 10  # bedenktijd bij blackjack
 COUNTDOWN = ["3️⃣", "2️⃣", "1️⃣"]  # aftellen voor de uitslag
+MAX_DOUBLES = 5  # hoe vaak je achter elkaar dubbel of niks mag
 PAIR_MULT = 1.75  # twee gelijke symbolen (RTP ≈ 92%)
 SUITS = ["♠️", "♥️", "♣️", "♦️"]
 RANKS = ["A", "2", "3", "4", "5", "6", "7", "8", "9", "10", "J", "Q", "K"]
@@ -108,11 +109,16 @@ class BlackjackView(discord.ui.View):
         bal = await self.cog.balance(self.ctx.guild.id, self.ctx.author.id)
         e = self.render(final=True, result=f"{text}\nSaldo: {self.cog.money(bal, self.cfg)}", color=color)
         self.cog.release(self.ctx)
+        dv = None
+        if payout > self.bet:
+            dv = DoubleView(self.cog, self.ctx, payout, self.cfg)
+            dv.message = self.message
+            e.set_footer(text="Dubbel of niks? Je hebt 10 seconden")
         if interaction:
-            await interaction.response.edit_message(embed=e, view=None)
+            await interaction.response.edit_message(embed=e, view=dv)
         elif self.message:
             try:
-                await self.message.edit(embed=e, view=None)
+                await self.message.edit(embed=e, view=dv)
             except discord.HTTPException:
                 pass
 
@@ -140,8 +146,64 @@ class BlackjackView(discord.ui.View):
         await self.finish(None)  # automatisch 'stand' als de 10 seconden om zijn
 
 
+class DoubleView(discord.ui.View):
+    """Na een winst: 10 seconden om dubbel-of-niks te spelen met je winst (50/50), of te cashen."""
+
+    def __init__(self, cog: "Casino", ctx, winnings: int, cfg: dict, round_: int = 0):
+        super().__init__(timeout=DECIDE_SECONDS)
+        self.cog, self.ctx, self.winnings, self.cfg, self.round = cog, ctx, winnings, cfg, round_
+        self.message: discord.Message | None = None
+        self.double.label = f"Dubbel of niks ({cog.money_plain(winnings * 2, cfg)})"
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.ctx.author.id:
+            await interaction.response.send_message("Dit is niet jouw spel.", ephemeral=True)
+            return False
+        return True
+
+    @discord.ui.button(emoji="🎲", style=discord.ButtonStyle.success)
+    async def double(self, interaction: discord.Interaction, _):
+        self.stop()
+        gid, uid = self.ctx.guild.id, self.ctx.author.id
+        if not await self.cog.take(gid, uid, self.winnings):
+            return await interaction.response.edit_message(
+                embed=err("Je hebt je winst al uitgegeven, dubbel of niks kan niet meer."), view=None)
+        won = random.random() < 0.5
+        payout = self.winnings * 2 if won else 0
+        await self.cog.settle(gid, uid, self.winnings, payout)
+        bal = await self.cog.balance(gid, uid)
+        m = self.cog.money
+        if won:
+            text = f"🎲 **Dubbel!** {m(self.winnings, self.cfg)} → {m(payout, self.cfg)}"
+            nxt = DoubleView(self.cog, self.ctx, payout, self.cfg, self.round + 1) if self.round + 1 < MAX_DOUBLES else None
+            e = embed(f"{text}\nSaldo: {m(bal, self.cfg)}" + (f"\n-# Nog een keer? Kies <t:{int(time.time()) + DECIDE_SECONDS}:R>" if nxt else ""),
+                      title="🎲 Dubbel of niks", color=GOLD)
+            await interaction.response.edit_message(embed=e, view=nxt)
+            if nxt:
+                nxt.message = self.message
+        else:
+            e = embed(f"💥 **Niks!** Je bent {m(self.winnings, self.cfg)} kwijt.\nSaldo: {m(bal, self.cfg)}",
+                      title="🎲 Dubbel of niks", color=LOSE)
+            await interaction.response.edit_message(embed=e, view=None)
+
+    @discord.ui.button(label="Cash out", emoji="💰", style=discord.ButtonStyle.secondary)
+    async def cashout(self, interaction: discord.Interaction, _):
+        self.stop()
+        await interaction.response.edit_message(view=None)
+
+    async def on_timeout(self):
+        if self.message:
+            try:
+                await self.message.edit(view=None)
+            except discord.HTTPException:
+                pass
+
+
 class Casino(commands.Cog):
     """Casino met virtuele munten (geen echt geld)."""
+
+    # korte namen die alleen werken met een casino-prefix (bv. "g s 1k"); ",s" blijft snipe
+    short_aliases = {"s": "slots", "c": "balance", "d": "daily", "w": "work", "r": "roulette", "lb": "baltop"}
 
     def __init__(self, bot):
         self.bot = bot
@@ -150,6 +212,18 @@ class Casino(commands.Cog):
     # ---------------- helpers ----------------
     async def cfg(self, guild_id: int) -> dict:
         return (await self.bot.db.get(guild_id))["casino"]
+
+    def money_plain(self, amount: int, cfg: dict) -> str:
+        return f"{amount:,}".replace(",", ".")
+
+    async def offer_double(self, ctx, msg: discord.Message, e: discord.Embed, winnings: int, cfg: dict):
+        """Zet de uitslag in het bericht, met dubbel-of-niks knoppen als er gewonnen is."""
+        if winnings <= 0:
+            return await msg.edit(embed=e)
+        view = DoubleView(self, ctx, winnings, cfg)
+        view.message = msg
+        e.set_footer(text=(e.footer.text + " • " if e.footer and e.footer.text else "") + "Dubbel of niks? Je hebt 10 seconden")
+        await msg.edit(embed=e, view=view)
 
     def money(self, amount: int, cfg: dict) -> str:
         return f"{cfg['emoji']} **{amount:,}**".replace(",", ".")
@@ -210,7 +284,7 @@ class Casino(commands.Cog):
         cfg = await self.cfg(ctx.guild.id)
         bal = await self.balance(ctx.guild.id, ctx.author.id)
         raw = (raw or "").lower().strip()
-        if raw in {"all", "alles", "max"}:
+        if raw in {"all", "alles", "max", "allin", "all-in", "a"}:
             bet = bal
         elif raw in {"half", "helft"}:
             bet = bal // 2
@@ -378,7 +452,7 @@ class Casino(commands.Cog):
                 desc, color, title = f"😢 Je verliest {self.money(amount, cfg)}", LOSE, "🎰 Slots"
             e = frame(result, title=title, desc=f"{desc}\nSaldo: {self.money(bal, cfg)}")
             e.color = color
-            await msg.edit(embed=e)
+            await self.offer_double(ctx, msg, e, payout if payout > amount else 0, cfg)
         finally:
             self.release(ctx)
 
@@ -418,12 +492,15 @@ class Casino(commands.Cog):
 
     @commands.command(aliases=["cf", "flip", "kopofmunt"])
     @commands.cooldown(1, 2, commands.BucketType.user)
-    async def coinflip(self, ctx, choice: str, bet: str = "100"):
-        """Kop of munt (×1,95). ,cf kop 500"""
-        choice = choice.lower()
+    async def coinflip(self, ctx, *args: str):
+        """Kop of munt (×1,95). ,cf all • ,cf 500 munt • ,cf kop 1k"""
         mapping = {"kop": "kop", "heads": "kop", "h": "kop", "munt": "munt", "tails": "munt", "t": "munt", "m": "munt", "k": "kop"}
-        if choice not in mapping:
-            return await ctx.send(embed=err("Kies `kop` of `munt`. Voorbeeld: `,cf kop 500`"))
+        choice, bet = "kop", "100"
+        for a in args[:2]:
+            if a.lower() in mapping:
+                choice = a.lower()
+            else:
+                bet = a
         amount = await self.place_bet(ctx, bet)
         if amount is None:
             return
@@ -437,19 +514,28 @@ class Casino(commands.Cog):
             bal = await self.balance(ctx.guild.id, ctx.author.id)
             text = (f"Het is **{outcome}**! 🎉 Je wint {self.money(payout, cfg)}" if won
                     else f"Het is **{outcome}**. 😢 Je verliest {self.money(amount, cfg)}")
-            e = embed(f"{text}\nSaldo: {self.money(bal, cfg)}", title="Kop of munt", color=WIN if won else LOSE)
-            await msg.edit(embed=e)
+            e = embed(f"{text}\nSaldo: {self.money(bal, cfg)}", title="🪙 Kop of munt", color=WIN if won else LOSE)
+            await self.offer_double(ctx, msg, e, payout, cfg)
         finally:
             self.release(ctx)
 
     @commands.command(aliases=["rou"])
     @commands.cooldown(1, 3, commands.BucketType.user)
-    async def roulette(self, ctx, bet_on: str, bet: str = "100"):
-        """Roulette: rood/zwart/even/oneven (×2), groen/0 (×36), of een getal 0-36 (×36)."""
-        bet_on = bet_on.lower()
+    async def roulette(self, ctx, *args: str):
+        """Roulette: rood/zwart/even/oneven (×2), groen/0 of een getal 0-36 (×36). ,roulette rood all • ,rou 1k zwart"""
         aliases = {"red": "rood", "r": "rood", "black": "zwart", "z": "zwart", "b": "zwart", "even": "even", "odd": "oneven",
                    "groen": "0", "green": "0"}
-        bet_on = aliases.get(bet_on, bet_on)
+        kinds = {"rood", "zwart", "even", "oneven"}
+        bet_on, bet = None, "100"
+        for i, a in enumerate(args[:2]):
+            a2 = aliases.get(a.lower(), a.lower())
+            # een getal is alleen een inzet-vak als het als eerste staat en er nog een inzet volgt: ,rou 17 500
+            is_vak = a2 in kinds or a.lower() in ("groen", "green") or (a2.isdigit() and int(a2) <= 36 and i == 0 and len(args) > 1)
+            if bet_on is None and is_vak:
+                bet_on = a2
+            else:
+                bet = a
+        bet_on = bet_on or ""
         valid_number = bet_on.isdigit() and 0 <= int(bet_on) <= 36
         if bet_on not in {"rood", "zwart", "even", "oneven"} and not valid_number:
             return await ctx.send(embed=err("Kies `rood`, `zwart`, `even`, `oneven`, `groen` of een getal 0-36."))
@@ -474,7 +560,7 @@ class Casino(commands.Cog):
             text = (f"🎉 Je wint {self.money(payout, cfg)} (×{mult})" if mult else f"😢 Je verliest {self.money(amount, cfg)}")
             e = embed(f"Het balletje valt op {dot} **{n}** ({color})\n{text}\nSaldo: {self.money(bal, cfg)}",
                       title="🎡 Roulette", color=WIN if mult else LOSE)
-            await msg.edit(embed=e)
+            await self.offer_double(ctx, msg, e, payout, cfg)
         finally:
             self.release(ctx)
 
@@ -485,7 +571,13 @@ class Casino(commands.Cog):
         cfg = await self.cfg(ctx.guild.id)
         p = ctx.clean_prefix
         e = embed(title="🎰 Casino", description="Speel met virtuele munten. Er wordt nooit met echt geld gespeeld.")
-        e.add_field(name="Spellen", value=f"`{p}slots <inzet>` • `{p}bj <inzet>` • `{p}cf kop <inzet>` • `{p}roulette rood <inzet>`", inline=False)
+        e.add_field(name="Spellen", value=f"`{p}slots <inzet>` • `{p}bj <inzet>` • `{p}cf <inzet> [kop/munt]` • `{p}roulette rood <inzet>`\n"
+                                          "Inzet: `100`, `1k`, `half` of `all`/`allin`. Gewonnen? Speel **dubbel of niks** (10 sec).", inline=False)
+        data = await self.bot.db.get(ctx.guild.id)
+        short = [k for k, t in data.get("cmd_prefixes", {}).items() if "casino" in t]
+        if short:
+            g = short[0]
+            e.add_field(name="Snel typen", value=f"`{g} cash` • `{g} cf all` • `{g} s 1k` • `{g} bj 500` • `{g} d` (daily) • `{g} w` (work)", inline=False)
         e.add_field(name="Munten verdienen", value=f"`{p}daily` • `{p}work` • `{p}pay @user <bedrag>`", inline=False)
         e.add_field(name="Overig", value=f"`{p}bal` • `{p}baltop` • `{p}slotstable`", inline=False)
         e.add_field(name="Status", value="🟢 aan" if cfg["enabled"] else "🔴 uit")

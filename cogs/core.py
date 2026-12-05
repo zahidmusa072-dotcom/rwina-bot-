@@ -4,7 +4,7 @@ import discord
 from discord.ext import commands
 
 from core import config
-from core.utils import embed, err, ok
+from core.utils import all_prefixes, embed, err, ok
 
 CATEGORY_NAMES = {
     "Core": "⚙️ Algemeen",
@@ -47,6 +47,11 @@ class HelpSelect(discord.ui.Select):
                 continue
             desc = (cmd.help or cmd.short_doc or "").split("\n")[0]
             lines.append(f"`{self.prefix}{cmd.qualified_name}` — {desc}")
+        if interaction.guild:
+            cps = (await self.bot.db.get(interaction.guild.id)).get("cmd_prefixes", {})
+            extra = [p for p, t in cps.items() if self.values[0].lower() in t]
+            if extra:
+                lines.insert(0, "Werkt ook met: " + " ".join(f"`{p} `" for p in extra) + "\n")
         e = embed(("\n".join(lines) or "Geen commands.")[:4096], title=CATEGORY_NAMES[self.values[0]])
         e.set_footer(text=f"{len(lines)} commands • {self.prefix}help <command> voor details")
         await interaction.response.edit_message(embed=e)
@@ -71,6 +76,8 @@ class Core(commands.Cog):
             e.add_field(name="Gebruik", value=f"`{prefix}{cmd.qualified_name} {cmd.signature}`".strip(), inline=False)
             if cmd.aliases:
                 e.add_field(name="Aliassen", value=", ".join(f"`{a}`" for a in cmd.aliases), inline=False)
+            if ctx.guild:
+                e.add_field(name="Prefixes", value=" ".join(f"`{p}{cmd.qualified_name}`" for p in await self.prefixes_for(ctx.guild, cmd)), inline=False)
             if isinstance(cmd, commands.Group):
                 subs = "\n".join(
                     f"`{prefix}{c.qualified_name} {c.signature}`".strip() + f" — {c.short_doc}" for c in cmd.commands
@@ -99,6 +106,16 @@ class Core(commands.Cog):
         view = discord.ui.View(timeout=120)
         view.add_item(HelpSelect(self.bot, prefix, ctx.author.id))
         await ctx.send(embed=e, view=view)
+
+    async def prefixes_for(self, guild: discord.Guild, cmd: commands.Command) -> list[str]:
+        """Alle prefixes waarmee dit command werkt in deze server."""
+        data = await self.bot.db.get(guild.id)
+        out = [data["prefix"], *data.get("prefixes", [])]
+        root = cmd.root_parent or cmd
+        for p, targets in data.get("cmd_prefixes", {}).items():
+            if (cmd.cog_name or "").lower() in targets or root.name in targets:
+                out.append(p + " ")
+        return out
 
     @commands.command()
     async def ping(self, ctx):
@@ -167,6 +184,66 @@ class Core(commands.Cog):
         extra.remove(old_prefix)
         await self.bot.db.save(ctx.guild.id, data)
         await ctx.send(embed=ok(f"`{old_prefix}` verwijderd."))
+
+    def _targets(self) -> dict[str, str]:
+        """geldige doelen voor een command-prefix: categorie (cog) of command -> nette naam"""
+        out = {name.lower(): CATEGORY_NAMES.get(name, name) for name in self.bot.cogs}
+        for c in self.bot.commands:
+            out.setdefault(c.name, f"{c.name}")
+        return out
+
+    @commands.group(invoke_without_command=True, aliases=["cmdprefixes", "cp"])
+    @commands.guild_only()
+    async def cmdprefix(self, ctx):
+        """Prefixes die alleen voor bepaalde commands werken, bijv. `g cf all` voor het casino."""
+        data = await self.bot.db.get(ctx.guild.id)
+        cps = data.get("cmd_prefixes", {})
+        lines = [f"`{p} ` → " + ", ".join(f"**{t}**" for t in targets) for p, targets in cps.items()]
+        e = embed("\n".join(lines) or "Geen command-prefixes.", title="⌨️ Prefix per command")
+        p = ctx.clean_prefix
+        e.add_field(name="Voorbeeld", value=f"`{p}cmdprefix add g casino` → `g cash`, `g cf all`, `g s 1k` werken\n"
+                                            f"`{p}cmdprefix add ? ticket` → `? ticket close`", inline=False)
+        e.set_footer(text=f"{p}cmdprefix add <prefix> <categorie/command...> • {p}cmdprefix remove <prefix> [categorie/command]")
+        await ctx.send(embed=e)
+
+    @cmdprefix.command(name="add")
+    @commands.has_permissions(manage_guild=True)
+    async def cmdprefix_add(self, ctx, prefix: str, *targets: str):
+        """Laat een prefix werken voor één of meer categorieën/commands: ,cmdprefix add g casino"""
+        if problem := self._valid_prefix(prefix):
+            return await ctx.send(embed=err(problem))
+        valid = self._targets()
+        targets = [t.lower() for t in targets]
+        wrong = [t for t in targets if t not in valid]
+        if not targets or wrong:
+            cats = ", ".join(f"`{n.lower()}`" for n in self.bot.cogs)
+            return await ctx.send(embed=err((f"Onbekend: {', '.join(wrong)}. " if wrong else "") + f"Kies een categorie ({cats}) of een command."))
+        data = await self.bot.db.get(ctx.guild.id)
+        if prefix.lower() in (x.lower() for x in all_prefixes(data)):
+            return await ctx.send(embed=err(f"`{prefix}` is al een gewone prefix en werkt dus al voor alles."))
+        cps = data.setdefault("cmd_prefixes", {})
+        key = next((k for k in cps if k.lower() == prefix.lower()), prefix)
+        if key not in cps and len(cps) >= 10:
+            return await ctx.send(embed=err("Maximaal 10 command-prefixes."))
+        cps[key] = sorted(set(cps.get(key, [])) | set(targets))
+        await self.bot.db.save(ctx.guild.id, data)
+        await ctx.send(embed=ok(f"`{key} ` werkt nu voor: " + ", ".join(f"**{valid[t]}**" for t in cps[key])))
+
+    @cmdprefix.command(name="remove", aliases=["del", "delete"])
+    @commands.has_permissions(manage_guild=True)
+    async def cmdprefix_remove(self, ctx, prefix: str, *targets: str):
+        """Haal een command-prefix weg (helemaal, of alleen voor bepaalde categorieën/commands)."""
+        data = await self.bot.db.get(ctx.guild.id)
+        cps = data.setdefault("cmd_prefixes", {})
+        key = next((k for k in cps if k.lower() == prefix.lower()), None)
+        if key is None:
+            return await ctx.send(embed=err(f"`{prefix}` is geen command-prefix."))
+        if targets:
+            cps[key] = [t for t in cps[key] if t not in {x.lower() for x in targets}]
+        if not targets or not cps[key]:
+            cps.pop(key)
+        await self.bot.db.save(ctx.guild.id, data)
+        await ctx.send(embed=ok(f"`{key}` aangepast." if key in cps else f"`{key}` verwijderd."))
 
     @commands.command()
     @commands.guild_only()

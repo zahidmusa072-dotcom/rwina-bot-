@@ -11,6 +11,7 @@ from . import config
 DEFAULT_SETTINGS: dict[str, Any] = {
     "prefix": config.DEFAULT_PREFIX,
     "prefixes": [],  # extra prefixes naast de hoofdprefix
+    "cmd_prefixes": {"g": ["casino"]},  # prefix -> categorieën/commands waarvoor hij werkt ("g cf all")
     "modlog_channel": None,
     "jail_role": None,
     "jail_channel": None,
@@ -168,7 +169,7 @@ CREATE TABLE IF NOT EXISTS jailed (
 def _deep_merge(base: dict, override: dict) -> dict:
     out = copy.deepcopy(base)
     for k, v in override.items():
-        if isinstance(v, dict) and isinstance(out.get(k), dict) and k != "role_limits":
+        if isinstance(v, dict) and isinstance(out.get(k), dict) and k not in ("role_limits", "cmd_prefixes"):
             out[k] = _deep_merge(out[k], v)
         else:
             out[k] = v

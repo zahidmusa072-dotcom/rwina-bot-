@@ -124,3 +124,25 @@ def all_prefixes(settings: dict) -> list[str]:
             if v and v not in out:
                 out.append(v)
     return sorted(out, key=len, reverse=True)  # langste eerst, zodat "!!" niet als "!" wordt gelezen
+
+
+def scoped_prefixes(settings: dict) -> list[str]:
+    """Prefixes die alleen voor bepaalde commands/categorieën gelden (bv. "g" voor casino). Met spatie erachter,
+    zodat "g cash" werkt maar een gewoon woord als "gaan" niet als command wordt gezien."""
+    out: list[str] = []
+    for p in settings.get("cmd_prefixes", {}):
+        for v in (p.lower() + " ", p.upper() + " "):
+            if v not in out:
+                out.append(v)
+    return out
+
+
+def scoped_targets(settings: dict, used_prefix: str) -> set[str] | None:
+    """Voor welke categorieën/commands geldt de gebruikte prefix? None = gewone prefix (alles mag)."""
+    if used_prefix.lower() in (p.lower() for p in all_prefixes(settings)) or used_prefix.startswith("<@"):
+        return None
+    key = used_prefix.strip().lower()
+    for p, targets in settings.get("cmd_prefixes", {}).items():
+        if p.lower() == key:
+            return {t.lower() for t in targets}
+    return None
