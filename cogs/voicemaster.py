@@ -5,6 +5,14 @@ from discord.ext import commands
 from core.utils import embed, err, ok
 
 
+async def set_everyone(channel: discord.abc.GuildChannel, **perms):
+    """Pas de @everyone overwrite aan zonder de andere instellingen (lock/ghost/music) te wissen."""
+    everyone = channel.guild.default_role
+    ow = channel.overwrites_for(everyone)
+    ow.update(**perms)
+    await channel.set_permissions(everyone, overwrite=ow)
+
+
 class RenameModal(discord.ui.Modal, title="Kanaal hernoemen"):
     name = discord.ui.TextInput(label="Nieuwe naam", max_length=90)
 
@@ -46,7 +54,7 @@ class MemberSelectView(discord.ui.View):
         done = []
         for user in self.select.values:
             member = interaction.guild.get_member(user.id)
-            if not member or member.id == interaction.user.id:
+            if not member or member.id in (interaction.user.id, interaction.guild.me.id):
                 continue
             if self.mode == "permit":
                 await self.channel.set_permissions(member, connect=True, view_channel=True)
@@ -84,25 +92,25 @@ class Interface(discord.ui.View):
     @discord.ui.button(emoji="🔒", style=discord.ButtonStyle.secondary, custom_id="vm:lock", row=0)
     async def lock(self, i: discord.Interaction, _):
         if ch := await self._owned(i):
-            await ch.set_permissions(i.guild.default_role, connect=False)
+            await set_everyone(ch, connect=False)
             await i.response.send_message(embed=ok(f"{ch.mention} is gelocked."), ephemeral=True)
 
     @discord.ui.button(emoji="🔓", style=discord.ButtonStyle.secondary, custom_id="vm:unlock", row=0)
     async def unlock(self, i: discord.Interaction, _):
         if ch := await self._owned(i):
-            await ch.set_permissions(i.guild.default_role, connect=None)
+            await set_everyone(ch, connect=None)
             await i.response.send_message(embed=ok(f"{ch.mention} is unlocked."), ephemeral=True)
 
     @discord.ui.button(emoji="👻", style=discord.ButtonStyle.secondary, custom_id="vm:ghost", row=0)
     async def ghost(self, i: discord.Interaction, _):
         if ch := await self._owned(i):
-            await ch.set_permissions(i.guild.default_role, view_channel=False)
+            await set_everyone(ch, view_channel=False)
             await i.response.send_message(embed=ok(f"{ch.mention} is verborgen."), ephemeral=True)
 
     @discord.ui.button(emoji="👁️", style=discord.ButtonStyle.secondary, custom_id="vm:reveal", row=0)
     async def reveal(self, i: discord.Interaction, _):
         if ch := await self._owned(i):
-            await ch.set_permissions(i.guild.default_role, view_channel=None)
+            await set_everyone(ch, view_channel=None)
             await i.response.send_message(embed=ok(f"{ch.mention} is weer zichtbaar."), ephemeral=True)
 
     @discord.ui.button(emoji="🎙️", style=discord.ButtonStyle.secondary, custom_id="vm:claim", row=0)
@@ -201,6 +209,12 @@ class VoiceMaster(commands.Cog):
     async def cog_load(self):
         self.bot.add_view(Interface(self))
 
+    async def cog_check(self, ctx):
+        # Subcommands erven de guild_only van de group niet (invoke_without_command=True).
+        if not ctx.guild:
+            raise commands.NoPrivateMessage()
+        return True
+
     # ---------------- helpers ----------------
     async def owner_id(self, channel: discord.abc.GuildChannel) -> int | None:
         row = await self.bot.db.fetchone("SELECT owner_id FROM vm_channels WHERE channel_id=?", channel.id)
@@ -249,14 +263,18 @@ class VoiceMaster(commands.Cog):
     # ---------------- listener ----------------
     @commands.Cog.listener()
     async def on_voice_state_update(self, member: discord.Member, before: discord.VoiceState, after: discord.VoiceState):
-        if member.bot:
-            return
         s = (await self.bot.db.get(member.guild.id))["voicemaster"]
-        if after.channel and after.channel.id == s["join_channel"]:
-            existing = await self.bot.db.fetchone(
+        if not member.bot and after.channel and after.channel.id == s["join_channel"]:
+            ch = None
+            for row in await self.bot.db.fetchall(
                 "SELECT channel_id FROM vm_channels WHERE guild_id=? AND owner_id=?", member.guild.id, member.id
-            )
-            if existing and (ch := member.guild.get_channel(existing["channel_id"])):
+            ):
+                ch = member.guild.get_channel(row["channel_id"])
+                if ch:
+                    break
+                # kanaal bestaat niet meer (bv. verwijderd terwijl de bot offline was)
+                await self.bot.db.execute("DELETE FROM vm_channels WHERE channel_id=?", row["channel_id"])
+            if ch:
                 try:
                     await member.move_to(ch)
                 except discord.HTTPException:
@@ -277,9 +295,18 @@ class VoiceMaster(commands.Cog):
                     await self.bot.db.execute(
                         "INSERT OR REPLACE INTO vm_channels (channel_id, guild_id, owner_id) VALUES (?,?,?)", ch.id, member.guild.id, member.id
                     )
-                    await member.move_to(ch)
                 except discord.HTTPException:
-                    pass
+                    ch = None
+                if ch:
+                    try:
+                        await member.move_to(ch)
+                    except discord.HTTPException:
+                        # lid was al weg (of verplaatsen mislukte): geen leeg kanaal laten staan
+                        try:
+                            await ch.delete(reason="VoiceMaster: leeg")
+                        except discord.HTTPException:
+                            pass
+                        await self.bot.db.execute("DELETE FROM vm_channels WHERE channel_id=?", ch.id)
         if before.channel and before.channel != after.channel and not before.channel.members:
             if await self.owner_id(before.channel) is not None:
                 try:
@@ -335,35 +362,36 @@ class VoiceMaster(commands.Cog):
     @commands.has_permissions(administrator=True)
     async def vm_defaultlimit(self, ctx, limit: int):
         """Standaard gebruikerslimiet (0 = geen)."""
-        await self.bot.db.update(ctx.guild.id, "voicemaster", default_limit=max(0, min(99, limit)))
+        limit = max(0, min(99, limit))
+        await self.bot.db.update(ctx.guild.id, "voicemaster", default_limit=limit)
         await ctx.send(embed=ok(f"Standaard limiet: **{limit}**"))
 
     @voicemaster.command(name="lock")
     async def vm_lock(self, ctx):
         """Lock je kanaal."""
         if ch := await self._require(ctx):
-            await ch.set_permissions(ctx.guild.default_role, connect=False)
+            await set_everyone(ch, connect=False)
             await ctx.send(embed=ok("🔒 Gelocked."))
 
     @voicemaster.command(name="unlock")
     async def vm_unlock(self, ctx):
         """Unlock je kanaal."""
         if ch := await self._require(ctx):
-            await ch.set_permissions(ctx.guild.default_role, connect=None)
+            await set_everyone(ch, connect=None)
             await ctx.send(embed=ok("🔓 Unlocked."))
 
     @voicemaster.command(name="hide", aliases=["ghost"])
     async def vm_hide(self, ctx):
         """Verberg je kanaal."""
         if ch := await self._require(ctx):
-            await ch.set_permissions(ctx.guild.default_role, view_channel=False)
+            await set_everyone(ch, view_channel=False)
             await ctx.send(embed=ok("👻 Verborgen."))
 
     @voicemaster.command(name="reveal", aliases=["unhide", "unghost"])
     async def vm_reveal(self, ctx):
         """Maak je kanaal zichtbaar."""
         if ch := await self._require(ctx):
-            await ch.set_permissions(ctx.guild.default_role, view_channel=None)
+            await set_everyone(ch, view_channel=None)
             await ctx.send(embed=ok("👁️ Zichtbaar."))
 
     @voicemaster.command(name="name", aliases=["rename"])
@@ -377,7 +405,8 @@ class VoiceMaster(commands.Cog):
     async def vm_limit(self, ctx, limit: int):
         """Zet een gebruikerslimiet (0 = geen)."""
         if ch := await self._require(ctx):
-            await ch.edit(user_limit=max(0, min(99, limit)))
+            limit = max(0, min(99, limit))
+            await ch.edit(user_limit=limit)
             await ctx.send(embed=ok(f"Limiet: **{limit or 'geen'}**"))
 
     @voicemaster.command(name="bitrate")
@@ -391,6 +420,8 @@ class VoiceMaster(commands.Cog):
     @voicemaster.command(name="permit", aliases=["allow"])
     async def vm_permit(self, ctx, member: discord.Member):
         """Laat iemand toe in je kanaal."""
+        if member.id in (ctx.author.id, ctx.guild.me.id):
+            return await ctx.send(embed=err("Dat kan niet bij jezelf of bij mij."))
         if ch := await self._require(ctx):
             await ch.set_permissions(member, connect=True, view_channel=True)
             await ctx.send(embed=ok(f"{member.mention} mag erin."))
@@ -398,6 +429,8 @@ class VoiceMaster(commands.Cog):
     @voicemaster.command(name="reject", aliases=["deny", "kick"])
     async def vm_reject(self, ctx, member: discord.Member):
         """Weiger iemand (en kick uit je kanaal)."""
+        if member.id in (ctx.author.id, ctx.guild.me.id):
+            return await ctx.send(embed=err("Dat kan niet bij jezelf of bij mij."))
         if ch := await self._require(ctx):
             await ch.set_permissions(member, connect=False)
             if member.voice and member.voice.channel == ch:

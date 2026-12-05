@@ -68,12 +68,20 @@ class TicketControls(discord.ui.View):
 
     @discord.ui.button(label="Sluiten", emoji="🔒", style=discord.ButtonStyle.danger, custom_id="ticket:close")
     async def close(self, interaction: discord.Interaction, _):
+        row = await self.cog.bot.db.fetchone(
+            "SELECT owner_id FROM tickets WHERE channel_id=? AND closed=0", interaction.channel.id
+        )
+        if not row:
+            return await interaction.response.send_message(embed=err("Dit is geen open ticket."), ephemeral=True)
+        if row["owner_id"] != interaction.user.id and not await self.cog.is_support(interaction.user):
+            return await interaction.response.send_message(embed=err("Je kunt dit ticket niet sluiten."), ephemeral=True)
         view = discord.ui.View(timeout=60)
         confirm = discord.ui.Button(label="Ja, sluiten", style=discord.ButtonStyle.danger)
 
         async def do_close(i: discord.Interaction):
             await i.response.defer()
-            await self.cog.close_ticket(i.channel, i.user)
+            if not await self.cog.close_ticket(i.channel, i.user):
+                await i.followup.send(embed=err("Dit ticket is al gesloten."), ephemeral=True)
 
         confirm.callback = do_close
         view.add_item(confirm)
@@ -88,7 +96,11 @@ class TicketControls(discord.ui.View):
             return await interaction.response.send_message(embed=err("Dit is geen ticket."), ephemeral=True)
         if row["claimed_by"]:
             return await interaction.response.send_message(embed=err(f"Al geclaimd door <@{row['claimed_by']}>."), ephemeral=True)
-        await self.cog.bot.db.execute("UPDATE tickets SET claimed_by=? WHERE channel_id=?", interaction.user.id, interaction.channel.id)
+        cur = await self.cog.bot.db.execute(
+            "UPDATE tickets SET claimed_by=? WHERE channel_id=? AND claimed_by IS NULL", interaction.user.id, interaction.channel.id
+        )
+        if not cur.rowcount:
+            return await interaction.response.send_message(embed=err("Dit ticket is al geclaimd."), ephemeral=True)
         await interaction.response.send_message(embed=ok(f"Ticket geclaimd door {interaction.user.mention}."))
 
 
@@ -103,6 +115,16 @@ class Tickets(commands.Cog):
         self.bot.add_view(PanelView(self))
         self.bot.add_view(TicketControls(self))
 
+    async def cog_check(self, ctx):
+        # Subcommands erven de guild_only van de group niet (invoke_without_command=True).
+        if not ctx.guild:
+            raise commands.NoPrivateMessage()
+        return True
+
+    async def is_open_ticket(self, channel) -> bool:
+        row = await self.bot.db.fetchone("SELECT 1 FROM tickets WHERE channel_id=? AND closed=0", channel.id)
+        return row is not None
+
     async def is_support(self, member: discord.Member) -> bool:
         if member.guild_permissions.manage_channels:
             return True
@@ -115,10 +137,16 @@ class Tickets(commands.Cog):
         async with lock:
             data = await self.bot.db.get(guild.id)
             s = data["tickets"]
-            open_count = await self.bot.db.fetchone(
-                "SELECT COUNT(*) c FROM tickets WHERE guild_id=? AND owner_id=? AND closed=0", guild.id, user.id
+            rows = await self.bot.db.fetchall(
+                "SELECT channel_id FROM tickets WHERE guild_id=? AND owner_id=? AND closed=0", guild.id, user.id
             )
-            if open_count["c"] >= max(1, int(s["max_open"])):
+            open_count = 0
+            for r in rows:
+                if guild.get_channel(r["channel_id"]):
+                    open_count += 1
+                else:  # kanaal is weg (bv. verwijderd terwijl de bot offline was)
+                    await self.bot.db.execute("UPDATE tickets SET closed=1 WHERE channel_id=?", r["channel_id"])
+            if open_count >= max(1, int(s["max_open"])):
                 return await interaction.response.send_message(embed=err("Je hebt al een open ticket."), ephemeral=True)
             await interaction.response.defer(ephemeral=True, thinking=True)
             s["counter"] = int(s["counter"]) + 1
@@ -143,6 +171,10 @@ class Tickets(commands.Cog):
                 )
             except discord.Forbidden:
                 return await interaction.followup.send(embed=err("Ik mis permissies om kanalen te maken."), ephemeral=True)
+            except discord.HTTPException:
+                return await interaction.followup.send(
+                    embed=err("Kon het ticket kanaal niet aanmaken (is de categorie vol?)."), ephemeral=True
+                )
 
             await self.bot.db.execute(
                 "INSERT INTO tickets (channel_id, guild_id, owner_id, topic, created_at) VALUES (?,?,?,?,?)",
@@ -162,6 +194,10 @@ class Tickets(commands.Cog):
     async def close_ticket(self, channel: discord.TextChannel, closer: discord.abc.User):
         row = await self.bot.db.fetchone("SELECT * FROM tickets WHERE channel_id=?", channel.id)
         if not row:
+            return False
+        # Atomisch markeren als gesloten, zodat dubbel klikken niet twee keer sluit.
+        cur = await self.bot.db.execute("UPDATE tickets SET closed=1 WHERE channel_id=? AND closed=0", channel.id)
+        if not cur.rowcount:
             return False
         s = (await self.bot.db.get(channel.guild.id))["tickets"]
         await channel.send(embed=embed(f"🔒 Ticket wordt gesloten door {closer.mention}…"))
@@ -185,7 +221,6 @@ class Tickets(commands.Cog):
                 await owner.send(embed=info, file=discord.File(io.BytesIO(data), f"{channel.name}.txt"))
             except discord.HTTPException:
                 pass
-        await self.bot.db.execute("UPDATE tickets SET closed=1 WHERE channel_id=?", channel.id)
         await asyncio.sleep(4)
         try:
             await channel.delete(reason=f"Ticket gesloten door {closer}")
@@ -197,7 +232,10 @@ class Tickets(commands.Cog):
         s = (await self.bot.db.get(channel.guild.id))["tickets"]
         e = embed(s["panel_description"], title=s["panel_title"])
         if s["topics"]:
-            e.add_field(name="Onderwerpen", value="\n".join(f"• **{t['name']}** {t.get('description') or ''}" for t in s["topics"]))
+            e.add_field(
+                name="Onderwerpen",
+                value="\n".join(f"• **{t['name']}** {t.get('description') or ''}" for t in s["topics"])[:1024],
+            )
         return await channel.send(embed=e, view=PanelView(self))
 
     @commands.Cog.listener()
@@ -253,7 +291,12 @@ class Tickets(commands.Cog):
         if action.lower() == "add":
             if len(topics) >= 25:
                 return await ctx.send(embed=err("Maximaal 25 onderwerpen."))
-            topics.append({"name": name, "description": desc.strip()})
+            name = name[:100]
+            if not name:
+                return await ctx.send(embed=err("Geef een naam op voor het onderwerp."))
+            if any(t["name"].lower() == name.lower() for t in topics):
+                return await ctx.send(embed=err("Dat onderwerp bestaat al."))
+            topics.append({"name": name, "description": desc.strip()[:100]})
         elif action.lower() in {"remove", "del"}:
             data["tickets"]["topics"] = [t for t in topics if t["name"].lower() != name.lower()]
         else:
@@ -276,6 +319,8 @@ class Tickets(commands.Cog):
         """Voeg iemand toe aan het ticket."""
         if not await self.is_support(ctx.author):
             return await ctx.send(embed=err("Alleen staff."))
+        if not await self.is_open_ticket(ctx.channel):
+            return await ctx.send(embed=err("Dit is geen open ticket."))
         await ctx.channel.set_permissions(member, view_channel=True, send_messages=True, read_message_history=True)
         await ctx.send(embed=ok(f"{member.mention} toegevoegd aan het ticket."))
 
@@ -284,6 +329,8 @@ class Tickets(commands.Cog):
         """Haal iemand uit het ticket."""
         if not await self.is_support(ctx.author):
             return await ctx.send(embed=err("Alleen staff."))
+        if not await self.is_open_ticket(ctx.channel):
+            return await ctx.send(embed=err("Dit is geen open ticket."))
         await ctx.channel.set_permissions(member, overwrite=None)
         await ctx.send(embed=ok(f"{member.mention} verwijderd uit het ticket."))
 
@@ -292,7 +339,9 @@ class Tickets(commands.Cog):
         """Hernoem het ticket kanaal."""
         if not await self.is_support(ctx.author):
             return await ctx.send(embed=err("Alleen staff."))
-        await ctx.channel.edit(name=name)
+        if not await self.is_open_ticket(ctx.channel):
+            return await ctx.send(embed=err("Dit is geen open ticket."))
+        await ctx.channel.edit(name=name[:100])
         await ctx.message.add_reaction("✅")
 
 

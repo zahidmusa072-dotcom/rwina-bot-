@@ -162,12 +162,14 @@ class Verify(commands.Cog):
         guild = interaction.guild
         s = (await self.bot.db.get(guild.id))["verify"]
         role = guild.get_role(s["role"] or 0)
+        if not s["enabled"] or not role:
+            return await interaction.response.send_message(embed=err("Verificatie is niet ingesteld."), ephemeral=True)
         unverified = guild.get_role(s["unverified_role"] or 0)
         try:
             await member.add_roles(role, reason="Geverifieerd")
             if unverified and unverified in member.roles:
                 await member.remove_roles(unverified, reason="Geverifieerd")
-        except discord.Forbidden:
+        except discord.HTTPException:
             return await interaction.response.send_message(
                 embed=err("Ik kan de rol niet geven. Zet mijn rol hoger dan de verify-rol."), ephemeral=True
             )
@@ -175,7 +177,7 @@ class Verify(commands.Cog):
         await self.log(guild, member, True)
         if s["welcome_dm"]:
             try:
-                await member.send(s["welcome_dm"].replace("{user}", member.mention).replace("{server}", guild.name))
+                await member.send(s["welcome_dm"].replace("{user}", member.mention).replace("{server}", guild.name)[:2000])
             except discord.HTTPException:
                 pass
 
@@ -200,7 +202,10 @@ class Verify(commands.Cog):
         channel = guild.get_channel(s["channel"] or 0)
         if not channel:
             raise ValueError("Geen verify kanaal ingesteld.")
-        e = discord.Embed(title=s["title"], description=s["description"], color=parse_color(s["color"]))
+        color = parse_color(s["color"])
+        if not 0 <= color <= 0xFFFFFF:
+            color = parse_color("#3BA2F5")
+        e = discord.Embed(title=s["title"], description=s["description"], color=color)
         if s["mode"] == "reaction":
             msg = await channel.send(embed=e)
             await msg.add_reaction("✅")
@@ -214,6 +219,8 @@ class Verify(commands.Cog):
         if not payload.guild_id or str(payload.emoji) != "✅" or not payload.member or payload.member.bot:
             return
         guild = self.bot.get_guild(payload.guild_id)
+        if guild is None:
+            return
         s = (await self.bot.db.get(guild.id))["verify"]
         if not s["enabled"] or s["mode"] != "reaction" or payload.message_id != s["panel_message"]:
             return
@@ -240,7 +247,7 @@ class Verify(commands.Cog):
         await self.log(guild, member, True)
         if s["welcome_dm"]:
             try:
-                await member.send(s["welcome_dm"].replace("{user}", member.mention).replace("{server}", guild.name))
+                await member.send(s["welcome_dm"].replace("{user}", member.mention).replace("{server}", guild.name)[:2000])
             except discord.HTTPException:
                 pass
 
@@ -287,6 +294,8 @@ class Verify(commands.Cog):
         mode = mode.lower()
         if mode not in {"reaction", "button", "captcha", "math"}:
             return await ctx.send(embed=err("Modus moet `reaction`, `button`, `captcha` of `math` zijn."))
+        if role.is_default() or role.managed:
+            return await ctx.send(embed=err("Deze rol kan niet als verify-rol gebruikt worden."))
         if role >= ctx.guild.me.top_role:
             return await ctx.send(embed=err("Die rol staat boven mijn hoogste rol."))
         await self.bot.db.update(ctx.guild.id, "verify", enabled=True, channel=channel.id, role=role.id, mode=mode)
@@ -302,7 +311,8 @@ class Verify(commands.Cog):
     @verify.command(name="age")
     async def v_age(self, ctx, days: int):
         """Minimale account leeftijd in dagen."""
-        await self.bot.db.update(ctx.guild.id, "verify", min_account_age_days=max(0, days))
+        days = max(0, days)
+        await self.bot.db.update(ctx.guild.id, "verify", min_account_age_days=days)
         await ctx.send(embed=ok(f"Minimale account leeftijd: **{days} dagen**."))
 
     @verify.command(name="log")
@@ -315,7 +325,8 @@ class Verify(commands.Cog):
     async def v_message(self, ctx, *, text: str):
         """Eigen paneeltekst: Titel | Beschrijving"""
         title, _, desc = text.partition("|")
-        await self.bot.db.update(ctx.guild.id, "verify", title=title.strip(), description=desc.strip() or title.strip())
+        title, desc = title.strip()[:256], (desc.strip() or title.strip())[:4096]
+        await self.bot.db.update(ctx.guild.id, "verify", title=title, description=desc)
         await ctx.send(embed=ok(f"Paneeltekst opgeslagen. Gebruik `{ctx.clean_prefix}verify panel` om opnieuw te sturen."))
 
     @verify.command(name="button")
@@ -327,6 +338,9 @@ class Verify(commands.Cog):
     @verify.command(name="color")
     async def v_color(self, ctx, color: str):
         """Kleur van het paneel (#hex)."""
+        value = parse_color(color, -1)
+        if not 0 <= value <= 0xFFFFFF:
+            return await ctx.send(embed=err("Ongeldige kleur. Gebruik een hex code, bv. `#3BA2F5`."))
         await self.bot.db.update(ctx.guild.id, "verify", color=color)
         await ctx.send(embed=ok("Kleur opgeslagen."))
 

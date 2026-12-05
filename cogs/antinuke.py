@@ -119,7 +119,7 @@ class AntiNuke(commands.Cog):
             if method == "kick" or member.bot:
                 await member.kick(reason=f"AntiNuke: {reason}")
                 return "gekickt"
-            keep = [r for r in member.roles if r.is_default() or r.managed or r >= guild.me.top_role]
+            keep = [r for r in member.roles if not r.is_default() and (r.managed or r >= guild.me.top_role)]
             await member.edit(roles=keep, reason=f"AntiNuke: {reason}")
             if not member.is_timed_out() and guild.me.guild_permissions.moderate_members:
                 try:
@@ -275,7 +275,8 @@ class AntiNuke(commands.Cog):
             return
         reason = None
         if key == "bot_add" and an["bot_add"]:
-            reason = "bot toegevoegd zonder whitelist"
+            if not (entry.target and entry.target.id in an["whitelist"]):
+                reason = "bot toegevoegd zonder whitelist"
         elif key == "guild_update" and an["vanity"] and getattr(entry.before, "vanity_url_code", None) != getattr(entry.after, "vanity_url_code", None):
             reason = "vanity URL gewijzigd"
         elif key == "role_give" and an["dangerous_role_grant"]:
@@ -381,17 +382,17 @@ class AntiNuke(commands.Cog):
         th = data["antinuke"]["thresholds"]
         if action not in ACTION_LABELS:
             return await ctx.send(embed=err("Acties: " + ", ".join(f"`{k}`" for k in ACTION_LABELS)))
-        if amount <= 0:
-            th.pop(action, None)
-        else:
-            th[action] = amount
+        # 0 opslaan i.p.v. de key weghalen: anders zet de deep-merge met de standaardwaarden hem
+        # na een herstart weer terug op de default.
+        th[action] = max(0, amount)
         await self.bot.db.save(ctx.guild.id, data)
         await ctx.send(embed=ok(f"Drempel `{action}`: **{amount or 'uit'}**"))
 
     @antinuke.command(name="window")
     async def an_window(self, ctx, seconds: int):
         """Tijdvenster in seconden voor de drempels."""
-        await self.bot.db.update(ctx.guild.id, "antinuke", window=max(5, min(seconds, 3600)))
+        seconds = max(5, min(seconds, 3600))
+        await self.bot.db.update(ctx.guild.id, "antinuke", window=seconds)
         await ctx.send(embed=ok(f"Tijdvenster: **{seconds}s**"))
 
     @antinuke.command(name="toggle")
@@ -417,10 +418,10 @@ class AntiNuke(commands.Cog):
         """Bekijk limieten per rol (ook voor rollen met administrator)."""
         data = await self.bot.db.get(ctx.guild.id)
         e = embed(title="🚫 Rol limieten", description=f"Straf bij overtreding: **{data['role_limit_punishment']}**")
-        for rid, cfg in data["role_limits"].items():
+        for rid, cfg in list(data["role_limits"].items())[:25]:
             lim = ", ".join(f"`{k}` {v}/u" for k, v in cfg.get("limits", {}).items()) or "-"
             blk = ", ".join(f"`{k}`" for k in cfg.get("blocked", [])) or "-"
-            e.add_field(name=getattr(ctx.guild.get_role(int(rid)), "name", rid), value=f"Limieten: {lim}\nGeblokkeerd: {blk}", inline=False)
+            e.add_field(name=getattr(ctx.guild.get_role(int(rid)), "name", rid), value=f"Limieten: {lim}\nGeblokkeerd: {blk}"[:1024], inline=False)
         p = ctx.clean_prefix
         e.set_footer(text=f"{p}rl set @rol <actie> <aantal/uur> • {p}rl block @rol <actie> • {p}rl unblock • {p}rl clear @rol • {p}rl actions")
         await ctx.send(embed=e)
@@ -437,7 +438,8 @@ class AntiNuke(commands.Cog):
             return await ctx.send(embed=err(f"Onbekende actie. Zie `{ctx.clean_prefix}rl actions`."))
         data = await self.bot.db.get(ctx.guild.id)
         cfg = data["role_limits"].setdefault(str(role.id), {"limits": {}, "blocked": []})
-        cfg["limits"][action] = max(0, per_hour)
+        per_hour = max(0, per_hour)
+        cfg["limits"][action] = per_hour
         await self.bot.db.save(ctx.guild.id, data)
         await ctx.send(embed=ok(f"{role.mention} mag **{ACTION_LABELS[action]}** max **{per_hour}x per uur**."))
 
