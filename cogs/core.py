@@ -9,6 +9,7 @@ from core.utils import all_prefixes, embed, err, ok
 CATEGORY_NAMES = {
     "Core": "⚙️ Algemeen",
     "Moderation": "🔨 Moderatie",
+    "Blacklist": "⛔ Blacklist",
     "Verify": "✅ Verificatie",
     "Tickets": "🎫 Tickets",
     "Stats": "📊 Statistieken",

@@ -17,6 +17,7 @@ log = logging.getLogger("bot")
 COGS = [
     "cogs.core",
     "cogs.moderation",
+    "cogs.blacklist",
     "cogs.verify",
     "cogs.tickets",
     "cogs.stats",

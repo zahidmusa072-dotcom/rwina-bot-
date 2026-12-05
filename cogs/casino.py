@@ -4,6 +4,7 @@ Er wordt nooit met echt geld gespeeld: munten bestaan alleen in de database van 
 De spellen sturen korte tekstberichten (zoals OwO) die tijdens het spel worden bijgewerkt.
 """
 import asyncio
+import logging
 import os
 import random
 import time
@@ -12,6 +13,8 @@ import discord
 from discord.ext import commands
 
 from core.utils import embed, err, ok
+
+log = logging.getLogger("casino")
 
 # symbool: (standaard emoji, gewicht, multiplier bij 3 gelijk)
 SYMBOLS = {
@@ -27,6 +30,8 @@ SYMBOLS = {
     "seven": ("7️⃣", 1, 500),
 }
 DECIDE_SECONDS = 10  # bedenktijd bij blackjack en dubbel of niks
+GAME_COOLDOWN = 5  # seconden wachten na elk spel
+DAILY_TRACK = [1, 1.2, 1.4, 1.6, 1.8, 2, 3]  # daily beloning per dag van de week-streak (× basisbedrag)
 MAX_DOUBLES = 5  # hoe vaak je achter elkaar dubbel of niks mag
 PAIR_MULT = 1.75  # twee gelijke symbolen (RTP ≈ 92%)
 SUITS = ["♠️", "♥️", "♣️", "♦️"]
@@ -214,6 +219,7 @@ class Casino(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
         self.playing: set[tuple[int, int]] = set()
+        self.last_game: dict[tuple[int, int], float] = {}  # einde van het laatste spel (voor de 5s cooldown)
         self.cash_emoji: str | None = None  # het eigen geld-icoon (application emoji), zie on_ready
 
     # ---------------- geld-icoon ----------------
@@ -229,7 +235,9 @@ class Casino(commands.Cog):
                 with open(CASH_IMAGE, "rb") as f:
                     e = await self.bot.create_application_emoji(name=CASH_EMOJI_NAME, image=f.read())
             self.cash_emoji = str(e)
-        except discord.HTTPException:
+            log.info("Geld-icoon klaar: %s", self.cash_emoji)
+        except (discord.HTTPException, OSError) as e:
+            log.warning("Geld-icoon uploaden mislukt (%s), gebruik 🪙", e)
             self.cash_emoji = None  # dan gewoon 🪙
 
     def cash(self, cfg: dict) -> str:
@@ -245,7 +253,11 @@ class Casino(commands.Cog):
         return f"{self.cash(cfg)} **{num(amount)}**"
 
     def sym(self, key: str, cfg: dict) -> str:
-        return cfg["emojis"].get(key) or SYMBOLS[key][0]
+        if cfg["emojis"].get(key):
+            return cfg["emojis"][key]
+        if key == "seven" and self.cash_emoji:  # jackpot = 3x de paarse briefjes
+            return self.cash_emoji
+        return SYMBOLS[key][0]
 
     def double_view(self, ctx, winnings: int, cfg: dict, base: str) -> "DoubleView | None":
         return DoubleView(self, ctx, winnings, cfg, base) if winnings > 0 else None
@@ -300,7 +312,11 @@ class Casino(commands.Cog):
         )
 
     def release(self, ctx):
-        self.playing.discard((ctx.guild.id, ctx.author.id))
+        """Spel klaar: speler vrijgeven en de cooldown van 5 seconden laten ingaan."""
+        key = (ctx.guild.id, ctx.author.id)
+        if key in self.playing:
+            self.playing.discard(key)
+            self.last_game[key] = time.monotonic()
 
     async def place_bet(self, ctx, raw: str) -> int | None:
         """Leest de inzet (getal, 1k, 2.5m, all, half), checkt limieten en schrijft hem af."""
@@ -330,6 +346,10 @@ class Casino(commands.Cog):
         if (ctx.guild.id, ctx.author.id) in self.playing:
             await self.say(ctx, "je bent al een spel aan het spelen!")
             return None
+        wait = GAME_COOLDOWN - (time.monotonic() - self.last_game.get((ctx.guild.id, ctx.author.id), -GAME_COOLDOWN))
+        if wait > 0:
+            await self.say(ctx, f"rustig aan! Je kunt over **{wait:.1f}s** weer spelen.", "⏱")
+            return None
         if not await self.take(ctx.guild.id, ctx.author.id, bet):
             await self.say(ctx, f"je hebt niet genoeg {cfg['currency']}! Je hebt {self.cash(cfg)} {num(bal)}.")
             return None
@@ -351,7 +371,7 @@ class Casino(commands.Cog):
 
     async def cog_command_error(self, ctx, error):
         # zorg dat een speler nooit 'vast' blijft zitten na een fout
-        self.release(ctx)
+        self.playing.discard((ctx.guild.id, ctx.author.id) if ctx.guild else None)
 
     # ---------------- saldo ----------------
     @commands.command(name="balance", aliases=["bal", "saldo", "wallet", "cash"])
@@ -370,25 +390,45 @@ class Casino(commands.Cog):
             allowed_mentions=discord.AllowedMentions.none(),
         )
 
-    @commands.command(aliases=["dagelijks"])
+    @commands.command(aliases=["dagelijks", "dailyreward", "dr"])
     async def daily(self, ctx):
-        """Haal je dagelijkse munten op (streak = bonus)."""
+        """Daily reward: elke 24 uur claimen. Elke dag op rij krijg je meer (dag 7 = ×3)."""
         cfg = await self.cfg(ctx.guild.id)
         await self.ensure(ctx.guild.id, ctx.author.id)
         row = await self.bot.db.fetchone("SELECT last_daily, streak FROM economy WHERE guild_id=? AND user_id=?", ctx.guild.id, ctx.author.id)
         now = int(time.time())
-        wait = row["last_daily"] + 86400 - now
-        if wait > 0:
-            return await self.say(ctx, f"je daily is weer klaar <t:{now + wait}:R>.", "⏱")
-        streak = row["streak"] + 1 if now - row["last_daily"] < 2 * 86400 else 1
-        bonus = min(streak - 1, 7) * 0.1
-        amount = int(int(cfg["daily"]) * (1 + bonus))
-        await self.bot.db.execute(
-            "UPDATE economy SET balance = balance + ?, last_daily=?, streak=? WHERE guild_id=? AND user_id=?",
-            amount, now, streak, ctx.guild.id, ctx.author.id,
+        c = self.cash(cfg)
+        ready_at = row["last_daily"] + 86400
+        if now < ready_at:
+            day = (row["streak"] - 1) % len(DAILY_TRACK) + 1 if row["streak"] else 0
+            return await ctx.send(
+                f"⏱ **| {ctx.author.display_name}**, je daily reward is weer klaar <t:{ready_at}:R> (<t:{ready_at}:t>)\n"
+                f"{self.daily_track(day, claimed_today=True)}", allowed_mentions=discord.AllowedMentions.none())
+        # streak blijft staan als je binnen 48 uur na je vorige claim weer claimt
+        streak = row["streak"] + 1 if row["last_daily"] and now - row["last_daily"] < 2 * 86400 else 1
+        day = (streak - 1) % len(DAILY_TRACK) + 1
+        amount = int(int(cfg["daily"]) * DAILY_TRACK[day - 1])
+        cur = await self.bot.db.execute(  # last_daily in de WHERE: 2x tegelijk claimen kan niet
+            "UPDATE economy SET balance = balance + ?, last_daily=?, streak=? WHERE guild_id=? AND user_id=? AND last_daily=?",
+            amount, now, streak, ctx.guild.id, ctx.author.id, row["last_daily"],
         )
-        extra = f" (+{int(bonus * 100)}% streak bonus)" if bonus else ""
-        await self.say(ctx, f"hier is je daily: {self.cash(cfg)} **{num(amount)}**{extra}!\n-# 🔥 Streak: {streak} dag(en)", "💰")
+        if cur.rowcount == 0:
+            return
+        bonus = " 🎉 **Weekbonus!**" if day == len(DAILY_TRACK) else ""
+        await ctx.send(
+            f"💰 **| {ctx.author.display_name}**, hier is je daily reward: {c} **{num(amount)}**!{bonus}\n"
+            f"{self.daily_track(day, claimed_today=True)}\n"
+            f"-# 🔥 Streak: {streak} dag(en) • volgende daily <t:{now + 86400}:R> • mis je een dag, dan begin je weer bij dag 1",
+            allowed_mentions=discord.AllowedMentions.none())
+
+    @staticmethod
+    def daily_track(day: int, claimed_today: bool) -> str:
+        """Dag 1-7 van de week-streak: ✅ geclaimd, 🎁 nog te gaan."""
+        parts = []
+        for i, mult in enumerate(DAILY_TRACK, start=1):
+            mark = "✅" if i <= day else ("🎁" if i < len(DAILY_TRACK) else "💎")
+            parts.append(f"{mark}`D{i} ×{mult:g}`")
+        return " ".join(parts)
 
     @commands.command(aliases=["werk"])
     async def work(self, ctx):
@@ -437,7 +477,6 @@ class Casino(commands.Cog):
 
     # ---------------- spellen ----------------
     @commands.command(aliases=["slot", "gokkast"])
-    @commands.cooldown(1, 3, commands.BucketType.user)
     async def slots(self, ctx, bet: str = "100"):
         """Speel de gokkast. ,slots 100 / ,slots 1k / ,slots all"""
         amount = await self.place_bet(ctx, bet)
@@ -522,7 +561,6 @@ class Casino(commands.Cog):
         view.message = await ctx.send(view.render(), view=view, allowed_mentions=none)
 
     @commands.command(aliases=["cf", "flip", "kopofmunt"])
-    @commands.cooldown(1, 2, commands.BucketType.user)
     async def coinflip(self, ctx, *args: str):
         """Kop of munt (×2). ,cf all • ,cf 500 munt • ,cf kop 1k"""
         mapping = {"kop": "kop", "heads": "kop", "h": "kop", "munt": "munt", "tails": "munt", "t": "munt", "m": "munt", "k": "kop"}
@@ -556,7 +594,6 @@ class Casino(commands.Cog):
             self.release(ctx)
 
     @commands.command(aliases=["rou"])
-    @commands.cooldown(1, 3, commands.BucketType.user)
     async def roulette(self, ctx, *args: str):
         """Roulette: rood/zwart/even/oneven (×2), groen/0 of een getal 0-36 (×36). ,roulette rood all • ,rou 1k zwart"""
         aliases = {"red": "rood", "r": "rood", "black": "zwart", "z": "zwart", "b": "zwart", "even": "even", "odd": "oneven",

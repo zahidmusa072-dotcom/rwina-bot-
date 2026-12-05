@@ -15,6 +15,9 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "modlog_channel": None,
     "jail_role": None,
     "jail_channel": None,
+    "mute_role": None,  # ,setup mute
+    "imute_role": None,
+    "rmute_role": None,
     "mod_confirm": True,  # ban/kick/softban/purge eerst laten bevestigen (10 sec)
     "verify": {
         "enabled": False,

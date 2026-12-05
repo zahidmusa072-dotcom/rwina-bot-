@@ -4,7 +4,8 @@ Alles-in-één bot met prefix `,` en een eigen web dashboard.
 
 | Module | Wat het doet |
 |---|---|
-| 🔨 Moderatie | ban, unban, softban, kick, timeout, warn/warnings, purge, lock/unlock, hide, slowmode, nick, role, jail, snipe/editsnipe, mod-log |
+| 🔨 Moderatie | ban, unban, softban, kick, timeout, mute/imute/rmute (met rollen), warn/warnings, purge, lock/unlock, hide, slowmode, nick, role, jail, snipe/editsnipe, mod-log, `,setup mute/jail/all` |
+| ⛔ Blacklist | `/blacklist add` met **hardban** (blijft verbannen, ook als iemand de ban weghaalt) of **softban** (eruit + berichten weg, bij terugkomen opnieuw), `/blacklist remove`, `/blacklist` lijst, `,hardban` |
 | ✅ Verificatie | ✅ reactie (standaard, zoals je voorbeeld), knop, captcha-afbeelding of rekensom; eigen tekst/kleur, min. accountleeftijd, unverified-rol, log, welkomst-DM |
 | 🎫 Tickets | paneel met knop, onderwerpen, claimen, sluiten met bevestiging, transcript naar logkanaal + DM, add/remove/rename |
 | 📊 Call & chat | `,vc` wie zit er in call (per kanaal), `,chat` actieve chatters + online status, `,activity` alles in één |
@@ -111,11 +112,22 @@ docker run -d --name mijnbot --env-file .env -p 8080:8080 -v $(pwd)/data:/app/da
 - **Prefix per command:** het casino werkt standaard ook met `g`: `g cash`, `g cf all`, `g s 1k`, `g bj 500`, `g d` (daily), `g w` (work). Zelf instellen: `,cmdprefix add <prefix> <categorie/command>` (bijv. `,cmdprefix add ? tickets`), weghalen met `,cmdprefix remove g`. `,help <command>` laat per command zien welke prefixes werken.
 - **Casino ziet eruit als OwO:** korte tekstberichten die live bijwerken (`___SLOTS___` met draaiende rollen, "zet X in … en wint Y"), met een eigen paars geld-icoon dat de bot zelf als emoji uploadt bij de eerste start (`assets/cash.png`, vervang dat plaatje voor een ander icoon). Coinflip betaalt ×2.
 - **Casino (OwO-stijl):** inzet in elke volgorde (`g cf 500 munt`, `g cf all`), `all`/`allin`/`half`/`1k`. Gewonnen? Dan krijg je 10 sec de knop **🎲 Dubbel of niks** (50/50, max 5x achter elkaar) of **💰 Cash out**. Alles met virtuele munten, geen echt geld.
+- **Casino cooldown en daily:** na elk spel 5 sec wachten. `g daily` kun je elke 24 uur claimen; claim je binnen 48 uur opnieuw, dan loopt je streak door (dag 1 ×1 tot dag 7 ×3 weekbonus). Het paarse geld-icoon is ook het jackpot symbool in de gokkast.
 - **Countdowns (10 sec):** blackjack (10 sec bedenktijd, daarna automatisch stand), 3-2-1 bij slots/coinflip/roulette, de laatste 10 sec van een giveaway tellen live af, `,ban`/`,kick`/`,softban`/`,purge` vragen 10 sec om bevestiging (`,modconfirm off` om uit te zetten) en captcha/rekensom bij verify moet binnen 10 sec.
+
+## Blacklist, hardban en mutes
+
+- `/blacklist add user:<iemand> mode:hardban reden:...` (of `,bl add @iemand hardban reden`). Werkt ook met een ID van iemand die niet in de server zit.
+  - **hardban**: verbannen. Haalt iemand (ook een andere admin) de ban weg, dan bant de bot meteen opnieuw. Alleen `/blacklist remove` heft het op.
+  - **softban**: verbannen en direct weer unbannen, zodat de berichten van de laatste 7 dagen weg zijn. Komt diegene terug, dan gebeurt het opnieuw zolang die op de blacklist staat.
+- **Over "IP ban":** een bot kan geen IP-adressen zien of bannen; dat kan alleen Discord zelf. Een gewone Discord ban blokkeert intern al nieuwe accounts van dezelfde persoon. De hardban zorgt dat de ban niet weg kan.
+- `,setup mute` maakt **muted** (niet typen/praten), **imuted** (geen afbeeldingen/embeds) en **rmuted** (geen reacties) en zet ze in alle kanalen. `,setup jail` maakt de **jailed** rol + **#jail**. `,setup all` doet alles in 1x en maakt ook **#mod-logs** als die er nog niet is. Bestaande rollen worden hergebruikt en nieuwe kanalen krijgen de regels automatisch.
+- `,mute @iemand [1h] [reden]` (zonder tijd = tot `,unmute`), `,imute`, `,rmute`, `,unmute`, `,iunmute`, `,runmute`. Wie gemute of gejaild is en de server verlaat, krijgt de rol terug bij terugkomen. Zonder mute rol valt `,mute` terug op een Discord timeout (`,timeout` / `,to` blijft ook gewoon werken).
 
 ## 4. Snel instellen in Discord
 
 ```
+,setup all                               → mute rollen + jail + mod-logs in 1x
 ,verify setup #verify @Member            → ✅ reactie-verificatie (of: button / captcha / math)
 ,ticket setup #tickets [Categorie]       → ticket paneel
 ,ticket supportrole @Staff
