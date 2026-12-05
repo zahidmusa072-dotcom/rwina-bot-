@@ -1,6 +1,7 @@
 """Whisper: spraakberichten omzetten naar tekst + anoniem 'fluisteren' naar iemand."""
 import asyncio
 import io
+import threading
 
 import aiohttp
 import discord
@@ -10,14 +11,17 @@ from core import config
 from core.utils import embed, err, ok
 
 _local_model = None
+_model_lock = threading.Lock()
+MAX_AUDIO_BYTES = 25 * 1024 * 1024  # limiet van de OpenAI Whisper API
 
 
 def _local_transcribe(data: bytes) -> str:
     global _local_model
     from faster_whisper import WhisperModel  # optioneel: pip install faster-whisper
 
-    if _local_model is None:
-        _local_model = WhisperModel(config.WHISPER_LOCAL_MODEL, device="cpu", compute_type="int8")
+    with _model_lock:
+        if _local_model is None:
+            _local_model = WhisperModel(config.WHISPER_LOCAL_MODEL, device="cpu", compute_type="int8")
     segments, _ = _local_model.transcribe(io.BytesIO(data))
     return " ".join(s.text.strip() for s in segments)
 
@@ -29,22 +33,29 @@ class Whisper(commands.Cog):
         self.bot = bot
 
     async def transcribe(self, attachment: discord.Attachment) -> str:
+        if attachment.size > MAX_AUDIO_BYTES:
+            raise RuntimeError("bestand is te groot (max 25 MB).")
         data = await attachment.read()
         if config.OPENAI_API_KEY:
             form = aiohttp.FormData()
             form.add_field("file", data, filename=attachment.filename or "voice.ogg", content_type=attachment.content_type or "audio/ogg")
             form.add_field("model", "whisper-1")
-            async with aiohttp.ClientSession() as s:
+            async with aiohttp.ClientSession(trust_env=True) as s:
                 async with s.post(
                     "https://api.openai.com/v1/audio/transcriptions",
                     data=form,
                     headers={"Authorization": f"Bearer {config.OPENAI_API_KEY}"},
                     timeout=aiohttp.ClientTimeout(total=120),
                 ) as r:
-                    body = await r.json(content_type=None)
+                    try:
+                        body = await r.json(content_type=None)
+                    except ValueError:
+                        body = None
+                    if not isinstance(body, dict):
+                        raise RuntimeError(f"onverwacht antwoord van OpenAI (HTTP {r.status})")
                     if r.status != 200:
-                        raise RuntimeError(body.get("error", {}).get("message", f"HTTP {r.status}"))
-                    return body.get("text", "").strip()
+                        raise RuntimeError((body.get("error") or {}).get("message", f"HTTP {r.status}"))
+                    return (body.get("text") or "").strip()
         try:
             return await asyncio.to_thread(_local_transcribe, data)
         except ImportError:
@@ -79,8 +90,15 @@ class Whisper(commands.Cog):
     async def transcribe_cmd(self, ctx):
         """Reply op een spraakbericht met ,transcribe om het als tekst te zien."""
         target = ctx.message
-        if ctx.message.reference:
-            target = ctx.message.reference.resolved or await ctx.channel.fetch_message(ctx.message.reference.message_id)
+        ref = ctx.message.reference
+        if ref and ref.message_id:
+            if isinstance(ref.resolved, discord.Message):
+                target = ref.resolved
+            else:
+                try:
+                    target = await ctx.channel.fetch_message(ref.message_id)
+                except discord.HTTPException:
+                    return await ctx.send(embed=err("Kon het bericht waarop je replyt niet vinden."))
         a = self.find_audio(target)
         if not a:
             return await ctx.send(embed=err("Reply op een spraakbericht of audiobestand."))

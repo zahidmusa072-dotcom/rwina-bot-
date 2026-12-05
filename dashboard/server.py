@@ -34,6 +34,9 @@ SECTIONS = [
     ("ai", "AI & Whisper", "🧠"),
 ]
 PROTECTED = {"antinuke", "rolelimits"}
+VERIFY_MODES = {"reaction", "button", "captcha", "math"}
+PUNISHMENTS = {"strip", "kick", "ban"}
+SESSION_TTL = 7 * 86400
 
 
 def redirect(url: str) -> web.Response:
@@ -42,8 +45,8 @@ def redirect(url: str) -> web.Response:
 
 def _int(v):
     try:
-        return int(v) if v not in (None, "", "none") else None
-    except ValueError:
+        return int(str(v).strip()) if v not in (None, "", "none") else None
+    except (TypeError, ValueError):
         return None
 
 
@@ -146,8 +149,33 @@ class Dashboard:
         return guild
 
     def check_csrf(self, s, form):
-        if form.get("csrf") != s["csrf"]:
+        token = form.get("csrf")
+        if not isinstance(token, str) or not secrets.compare_digest(token, s["csrf"]):
             raise web.HTTPForbidden(text="Ongeldige CSRF token, ververs de pagina.")
+
+    def grantable_role(self, guild: discord.Guild, user_id: int, rid: int | None, current=None) -> int | None:
+        """Rol die de bot aan mensen gaat geven: alleen toestaan als de gebruiker hem zelf ook zou mogen geven.
+
+        Zonder deze check kan iemand met alleen Manage Server bv. een Administrator rol als verify-rol of
+        staff rang instellen en zichzelf zo via de bot rechten geven."""
+        if rid is None:
+            return None
+        if rid == current or (isinstance(current, list) and rid in current):
+            return rid  # ongewijzigde waarde (bv. ingesteld door de eigenaar) niet weggooien
+        role = guild.get_role(rid)
+        if role is None or role.is_default() or role.managed:
+            return None
+        if user_id == guild.owner_id or user_id in config.OWNER_IDS:
+            return rid
+        member = guild.get_member(user_id)
+        if member is None or not role < member.top_role:
+            return None
+        return rid
+
+    def cleanup_sessions(self):
+        t = time.time()
+        for sid in [k for k, v in self.sessions.items() if v["expires"] < t]:
+            self.sessions.pop(sid, None)
 
     # ---------------- auth ----------------
     async def index(self, request):
@@ -171,14 +199,17 @@ class Dashboard:
             "prompt": "none",
         }
         resp = redirect("https://discord.com/oauth2/authorize?" + urlencode(params))
-        resp.set_cookie("oauth_state", state, max_age=600, httponly=True, samesite="Lax")
+        resp.set_cookie("oauth_state", state, max_age=600, httponly=True, samesite="Lax",
+                        secure=config.DASHBOARD_URL.startswith("https"))
         return resp
 
     async def callback(self, request):
         code, state = request.query.get("code"), request.query.get("state")
-        if not code or state != request.cookies.get("oauth_state"):
+        expected = request.cookies.get("oauth_state")
+        # state moet bestaan én overeenkomen (anders: login CSRF zonder state/cookie)
+        if not code or not state or not expected or not secrets.compare_digest(state, expected):
             raise web.HTTPFound("/")
-        async with aiohttp.ClientSession() as http:
+        async with aiohttp.ClientSession(trust_env=True, timeout=aiohttp.ClientTimeout(total=20)) as http:
             async with http.post(f"{API}/oauth2/token", data={
                 "client_id": config.CLIENT_ID,
                 "client_secret": config.CLIENT_SECRET,
@@ -186,23 +217,30 @@ class Dashboard:
                 "code": code,
                 "redirect_uri": f"{config.DASHBOARD_URL}/callback",
             }) as r:
-                token = await r.json()
-            if "access_token" not in token:
-                return self.render("error.html", request, message=f"OAuth mislukt: {token}", status=400)
+                token = await r.json(content_type=None)
+            if not isinstance(token, dict) or "access_token" not in token:
+                err_msg = token.get("error_description") or token.get("error") if isinstance(token, dict) else None
+                return self.render("error.html", request, message=f"OAuth mislukt: {err_msg or 'onbekende fout'}", status=400)
             headers = {"Authorization": f"Bearer {token['access_token']}"}
             async with http.get(f"{API}/users/@me", headers=headers) as r:
-                user = await r.json()
+                user = await r.json(content_type=None)
             async with http.get(f"{API}/users/@me/guilds", headers=headers) as r:
-                guilds = await r.json()
+                guilds = await r.json(content_type=None)
+        if not isinstance(user, dict) or not str(user.get("id", "")).isdigit():
+            return self.render("error.html", request, message="OAuth mislukt: kon je Discord account niet ophalen.", status=400)
+        self.cleanup_sessions()
+        old = request.cookies.get("sid")
+        if old:
+            self.sessions.pop(old, None)
         sid = secrets.token_urlsafe(32)
         self.sessions[sid] = {
             "user": user,
             "guilds": guilds if isinstance(guilds, list) else [],
             "csrf": secrets.token_urlsafe(16),
-            "expires": time.time() + 7 * 86400,
+            "expires": time.time() + SESSION_TTL,
         }
         resp = redirect("/servers")
-        resp.set_cookie("sid", sid, max_age=7 * 86400, httponly=True, samesite="Lax",
+        resp.set_cookie("sid", sid, max_age=SESSION_TTL, httponly=True, samesite="Lax",
                         secure=config.DASHBOARD_URL.startswith("https"))
         resp.del_cookie("oauth_state")
         return resp
@@ -220,14 +258,16 @@ class Dashboard:
         uid = int(s["user"]["id"])
         cards = []
         for g in s["guilds"]:
-            perms = int(g.get("permissions", 0))
+            if not isinstance(g, dict) or "id" not in g:
+                continue
+            perms = _int(g.get("permissions")) or 0
             if not (g.get("owner") or perms & 0x8 or perms & 0x20):
                 continue
             gid = int(g["id"])
             guild = self.bot.get_guild(gid)
             icon = f"https://cdn.discordapp.com/icons/{gid}/{g['icon']}.png?size=128" if g.get("icon") else None
             cards.append({
-                "id": gid, "name": g["name"], "icon": icon, "in": bool(guild and self.can_manage(guild, uid)),
+                "id": gid, "name": g.get("name") or str(gid), "icon": icon, "in": bool(guild and self.can_manage(guild, uid)),
                 "members": guild.member_count if guild else None, "invite": self.invite_url(gid),
             })
         cards.sort(key=lambda c: (not c["in"], c["name"].lower()))
@@ -330,10 +370,12 @@ class Dashboard:
             data["giveaway"]["manager_role"] = _int(g("giveaway_manager"))
         elif section == "verify":
             v = data["verify"]
+            mode = g("mode", "reaction")
             v.update(
-                enabled=chk("enabled"), mode=g("mode", "reaction"), channel=_int(g("channel")), role=_int(g("role")),
-                unverified_role=_int(g("unverified_role")), log_channel=_int(g("log_channel")),
-                min_account_age_days=_int(g("min_account_age_days")) or 0, title=g("title", "")[:256],
+                enabled=chk("enabled"), mode=mode if mode in VERIFY_MODES else "reaction", channel=_int(g("channel")),
+                role=self.grantable_role(guild, uid, _int(g("role")), v["role"]),
+                unverified_role=self.grantable_role(guild, uid, _int(g("unverified_role")), v["unverified_role"]), log_channel=_int(g("log_channel")),
+                min_account_age_days=max(0, _int(g("min_account_age_days")) or 0), title=g("title", "")[:256],
                 description=g("description", "")[:4000], button_label=g("button_label", "Verifiëren")[:80],
                 color=g("color", "#3BA2F5"), welcome_dm=g("welcome_dm", "")[:1500],
             )
@@ -352,39 +394,46 @@ class Dashboard:
             )
         elif section == "antinuke":
             a = data["antinuke"]
+            punishment = g("punishment", "strip")
             a.update(
-                enabled=chk("enabled"), punishment=g("punishment", "strip"), window=max(5, min(3600, _int(g("window")) or 60)),
+                enabled=chk("enabled"), punishment=punishment if punishment in PUNISHMENTS else "strip", window=max(5, min(3600, _int(g("window")) or 60)),
                 bot_add=chk("bot_add"), vanity=chk("vanity"), dangerous_role_grant=chk("dangerous_role_grant"),
                 revert=chk("revert"), log_channel=_int(g("log_channel")), whitelist=_ints([g("whitelist", "")]),
             )
             th = {}
             for key in ACTION_LABELS:
                 val = _int(g(f"th_{key}"))
-                if val:
+                if val and val > 0:
                     th[key] = val
             a["thresholds"] = th
             if uid == guild.owner_id or uid in config.OWNER_IDS:
                 a["admins"] = _ints([g("admins", "")])
         elif section == "rolelimits":
-            data["role_limit_punishment"] = g("punishment", data["role_limit_punishment"])
+            punishment = g("punishment", data["role_limit_punishment"])
+            if punishment in PUNISHMENTS:
+                data["role_limit_punishment"] = punishment
             rid = _int(g("role_id"))
             if rid:
                 if chk("delete"):
                     data["role_limits"].pop(str(rid), None)
-                else:
-                    limits = {k: _int(g(f"lim_{k}")) for k in ACTION_LABELS if _int(g(f"lim_{k}")) is not None}
+                elif guild.get_role(rid) is not None:
+                    limits = {k: max(0, _int(g(f"lim_{k}"))) for k in ACTION_LABELS if _int(g(f"lim_{k}")) is not None}
                     blocked = [k for k in ACTION_LABELS if chk(f"blk_{k}")]
                     data["role_limits"][str(rid)] = {"limits": limits, "blocked": blocked}
         elif section == "staff":
             st = data["staff"]
             was = st["enabled"]
-            ranks = [_int(g(f"rank_{i}")) for i in range(1, 11)]
+            ranks = []
+            for i in range(1, 11):
+                rid = self.grantable_role(guild, uid, _int(g(f"rank_{i}")), st["ranks"])
+                if rid and rid not in ranks:
+                    ranks.append(rid)
             st.update(
-                enabled=chk("enabled"), ranks=[r for r in ranks if r],
-                promote_points=_int(g("promote_points")) or 0, demote_points=_int(g("demote_points")) or 0,
-                inactive_days=_int(g("inactive_days")) or 0, period_days=max(1, _int(g("period_days")) or 7),
-                message_points=_int(g("message_points")) or 0, message_cooldown=_int(g("message_cooldown")) or 0,
-                voice_points_per_minute=_int(g("voice_points_per_minute")) or 0, log_channel=_int(g("log_channel")),
+                enabled=chk("enabled"), ranks=ranks,
+                promote_points=max(0, _int(g("promote_points")) or 0), demote_points=max(0, _int(g("demote_points")) or 0),
+                inactive_days=max(0, _int(g("inactive_days")) or 0), period_days=max(1, _int(g("period_days")) or 7),
+                message_points=max(0, _int(g("message_points")) or 0), message_cooldown=max(0, _int(g("message_cooldown")) or 0),
+                voice_points_per_minute=max(0, _int(g("voice_points_per_minute")) or 0), log_channel=_int(g("log_channel")),
                 demote_lowest_removes=chk("demote_lowest_removes"), exempt=_ints([g("exempt", "")]),
             )
             if st["enabled"] and not was:
@@ -402,6 +451,8 @@ class Dashboard:
                 style_notes=g("style_notes", "")[:2000],
             )
             data["whisper"]["auto_transcribe"] = chk("auto_transcribe")
+        else:
+            raise web.HTTPNotFound()
         await self.bot.db.save(guild.id, data)
         self.flash(s, "Opgeslagen ✔")
         raise web.HTTPFound(f"/servers/{guild.id}/{section}")

@@ -2,10 +2,12 @@
 import asyncio
 import html as htmllib
 import json
+import logging
 import os
 import re
 import shutil
 import tempfile
+import threading
 
 import aiohttp
 import discord
@@ -13,6 +15,8 @@ from discord.ext import commands
 
 from core import config
 from core.utils import err, human_number, ok
+
+log = logging.getLogger("social")
 
 UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -43,6 +47,17 @@ PLATFORM_STYLE = {
 }
 
 
+USERNAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+DOWNLOAD_TIMEOUT = 90
+
+
+def _num(value) -> int | None:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
 def platform_of(url: str):
     for key, val in PLATFORM_STYLE.items():
         if key in url.lower():
@@ -50,10 +65,16 @@ def platform_of(url: str):
     return ("Video", config.COLOR, "🎬")
 
 
-def _download(url: str, max_bytes: int, folder: str) -> dict:
+def _download(url: str, max_bytes: int, folder: str, cancel: threading.Event) -> dict:
     import yt_dlp
 
     limit = max_bytes - 300_000
+
+    def _hook(_status):
+        # wordt tijdens het downloaden aangeroepen; zo kunnen we een download na een timeout echt afbreken
+        if cancel.is_set():
+            raise yt_dlp.utils.DownloadCancelled("timeout")
+
     opts = {
         "outtmpl": os.path.join(folder, "video.%(ext)s"),
         "format": f"b[ext=mp4][filesize<{limit}]/b[filesize<{limit}]/b[ext=mp4]/b",
@@ -63,6 +84,8 @@ def _download(url: str, max_bytes: int, folder: str) -> dict:
         "noplaylist": True,
         "merge_output_format": "mp4",
         "http_headers": {"User-Agent": UA},
+        "socket_timeout": 20,
+        "progress_hooks": [_hook],
     }
     if config.YTDLP_COOKIES and os.path.exists(config.YTDLP_COOKIES):
         opts["cookiefile"] = config.YTDLP_COOKIES
@@ -70,8 +93,16 @@ def _download(url: str, max_bytes: int, folder: str) -> dict:
         info = ydl.extract_info(url, download=True)
         if info.get("_type") == "playlist" and info.get("entries"):
             info = info["entries"][0]
-        files = [f for f in os.listdir(folder) if f.startswith("video.")]
-        info["_file"] = os.path.join(folder, files[0]) if files else None
+        path = None
+        for d in info.get("requested_downloads") or []:
+            if d.get("filepath") and os.path.exists(d["filepath"]):
+                path = d["filepath"]
+                break
+        if not path:
+            # nooit een half gedownloade .part/.ytdl file uploaden
+            files = [f for f in os.listdir(folder) if f.startswith("video.") and not f.endswith((".part", ".ytdl", ".temp"))]
+            path = os.path.join(folder, files[0]) if files else None
+        info["_file"] = path
         return info
 
 
@@ -84,7 +115,9 @@ class Social(commands.Cog):
         self.sem = asyncio.Semaphore(2)
 
     async def cog_load(self):
-        self.session = aiohttp.ClientSession(headers={"User-Agent": UA, "Accept-Language": "en-US,en;q=0.9"})
+        self.session = aiohttp.ClientSession(
+            headers={"User-Agent": UA, "Accept-Language": "en-US,en;q=0.9"}, trust_env=True
+        )
 
     async def cog_unload(self):
         if self.session:
@@ -93,14 +126,21 @@ class Social(commands.Cog):
     # ---------------- reposter ----------------
     async def repost(self, message: discord.Message, url: str) -> bool:
         name, color, emoji = platform_of(url)
+        max_bytes = message.guild.filesize_limit if message.guild else discord.utils.DEFAULT_FILE_SIZE_LIMIT_BYTES
         folder = tempfile.mkdtemp(prefix="repost_")
+        cancel = threading.Event()
+        job = None
         try:
             async with self.sem, message.channel.typing():
-                info = await asyncio.wait_for(
-                    asyncio.to_thread(_download, url, message.guild.filesize_limit, folder), timeout=90
-                )
+                job = asyncio.ensure_future(asyncio.to_thread(_download, url, max_bytes, folder, cancel))
+                try:
+                    # shield: bij een timeout blijft de thread toch lopen; we breken hem af via `cancel`
+                    info = await asyncio.wait_for(asyncio.shield(job), timeout=DOWNLOAD_TIMEOUT)
+                except asyncio.TimeoutError:
+                    cancel.set()
+                    return False
             path = info.get("_file")
-            if not path or not os.path.exists(path) or os.path.getsize(path) > message.guild.filesize_limit:
+            if not path or not os.path.exists(path) or os.path.getsize(path) > max_bytes:
                 return False
             title = (info.get("description") or info.get("title") or "").strip()
             e = discord.Embed(description=title[:300] or None, color=color, url=url)
@@ -120,14 +160,24 @@ class Social(commands.Cog):
             await message.channel.send(
                 content=f"Gedeeld door {message.author.mention}",
                 embed=e,
-                file=discord.File(path, filename=f"{name.split()[0].lower()}.mp4"),
+                file=discord.File(path, filename=f"{name.split()[0].lower()}{os.path.splitext(path)[1] or '.mp4'}"),
                 allowed_mentions=discord.AllowedMentions.none(),
             )
             return True
         except Exception:
+            log.debug("Repost mislukt voor %s", url, exc_info=True)
             return False
         finally:
-            shutil.rmtree(folder, ignore_errors=True)
+            if job is not None and not job.done():
+                # thread draait nog: pas opruimen als hij klaar is, anders schrijft yt-dlp de map opnieuw vol
+                def _cleanup(f: asyncio.Future):
+                    if not f.cancelled():
+                        f.exception()  # ophalen zodat asyncio niet klaagt over een nooit opgehaalde fout
+                    shutil.rmtree(folder, ignore_errors=True)
+
+                job.add_done_callback(_cleanup)
+            else:
+                shutil.rmtree(folder, ignore_errors=True)
 
     @commands.Cog.listener()
     async def on_message(self, message: discord.Message):
@@ -142,7 +192,7 @@ class Social(commands.Cog):
         prefix = (await self.bot.db.get(message.guild.id))["prefix"]
         if message.content.startswith(prefix):
             return
-        url = match.group(0).rstrip(")>")
+        url = match.group(0).rstrip(")>|")
         success = await self.repost(message, url)
         if success and s["delete_original"] and message.content.strip() == match.group(0):
             try:
@@ -153,7 +203,12 @@ class Social(commands.Cog):
     @commands.command(name="repost", aliases=["dl", "download"])
     async def repost_cmd(self, ctx, url: str):
         """Download/repost handmatig een video link."""
-        if not await self.repost(ctx.message, url):
+        url = url.strip("<>")
+        m = LINK_RE.match(url)
+        if not m:
+            # alleen ondersteunde platforms: anders kan yt-dlp naar willekeurige (interne) adressen gestuurd worden
+            return await ctx.send(embed=err("Deze link wordt niet ondersteund (TikTok, Instagram, YouTube Shorts, X, Reddit, Snapchat)."))
+        if not await self.repost(ctx.message, m.group(0).rstrip(")>|")):
             await ctx.send(embed=err("Kon deze video niet downloaden (privé, te groot of niet ondersteund)."))
 
     @commands.group(name="reposter", invoke_without_command=True)
@@ -201,6 +256,8 @@ class Social(commands.Cog):
     async def snap(self, ctx, username: str):
         """Toon een Snapchat account."""
         username = username.lstrip("@").lower()
+        if not USERNAME_RE.match(username):
+            return await ctx.send(embed=err("Ongeldige gebruikersnaam."))
         url = f"https://www.snapchat.com/add/{username}"
         snapcode = f"https://app.snapchat.com/web/deeplink/snapcode?username={username}&type=PNG&size=240"
         display, bio, subs, avatar = username, None, None, None
@@ -214,14 +271,14 @@ class Social(commands.Cog):
             info = prof.get("userInfo") or {}
             display = pub.get("title") or info.get("displayName") or username
             bio = pub.get("bio")
-            subs = pub.get("subscriberCount")
+            subs = _num(pub.get("subscriberCount"))
             avatar = pub.get("profilePictureUrl") or (info.get("bitmoji3d") or {}).get("avatarImage", {}).get("url")
         except Exception:
             pass
         e = discord.Embed(title=f"👻 {display}", url=url, description=bio, color=0xFFFC00)
         e.add_field(name="Gebruikersnaam", value=f"@{username}")
         if subs:
-            e.add_field(name="Abonnees", value=human_number(int(subs)))
+            e.add_field(name="Abonnees", value=human_number(subs))
         e.set_thumbnail(url=avatar or snapcode)
         e.set_image(url=snapcode)
         e.set_footer(text="Snapchat • scan de snapcode om toe te voegen")
@@ -233,6 +290,8 @@ class Social(commands.Cog):
     async def tiktok(self, ctx, username: str):
         """Toon een TikTok account."""
         username = username.lstrip("@")
+        if not USERNAME_RE.match(username):
+            return await ctx.send(embed=err("Ongeldige gebruikersnaam."))
         url = f"https://www.tiktok.com/@{username}"
         try:
             status, html = await self._get(url)
@@ -252,10 +311,10 @@ class Social(commands.Cog):
         )
         e.set_author(name=f"@{user.get('uniqueId', username)}", url=url)
         e.set_thumbnail(url=user.get("avatarLarger") or user.get("avatarMedium"))
-        e.add_field(name="Volgers", value=human_number(int(stats.get("followerCount", 0))))
-        e.add_field(name="Volgend", value=human_number(int(stats.get("followingCount", 0))))
-        e.add_field(name="Likes", value=human_number(int(stats.get("heartCount") or stats.get("heart") or 0)))
-        e.add_field(name="Video's", value=human_number(int(stats.get("videoCount", 0))))
+        e.add_field(name="Volgers", value=human_number(_num(stats.get("followerCount"))))
+        e.add_field(name="Volgend", value=human_number(_num(stats.get("followingCount"))))
+        e.add_field(name="Likes", value=human_number(_num(stats.get("heartCount") or stats.get("heart"))))
+        e.add_field(name="Video's", value=human_number(_num(stats.get("videoCount"))))
         if user.get("privateAccount"):
             e.add_field(name="Privé", value="🔒 ja")
         e.set_footer(text="TikTok")
@@ -265,6 +324,8 @@ class Social(commands.Cog):
     async def instagram(self, ctx, username: str):
         """Toon een Instagram account."""
         username = username.lstrip("@")
+        if not USERNAME_RE.match(username):
+            return await ctx.send(embed=err("Ongeldige gebruikersnaam."))
         url = f"https://www.instagram.com/{username}/"
         user = None
         try:
@@ -303,6 +364,8 @@ class Social(commands.Cog):
     async def youtube(self, ctx, handle: str):
         """Link naar een YouTube kanaal (@handle)."""
         handle = handle.lstrip("@")
+        if not USERNAME_RE.match(handle):
+            return await ctx.send(embed=err("Ongeldige handle."))
         url = f"https://www.youtube.com/@{handle}"
         title, avatar, desc = f"@{handle}", None, None
         try:

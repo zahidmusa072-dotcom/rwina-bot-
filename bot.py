@@ -81,9 +81,11 @@ class Bot(commands.Bot):
 
     async def close(self):
         if self.dashboard:
-            await self.dashboard.stop()
-        await self.db.close()
+            dashboard, self.dashboard = self.dashboard, None
+            await dashboard.stop()
+        # eerst de cogs uitladen (cog_unload kan de database nog nodig hebben), daarna pas de db dicht
         await super().close()
+        await self.db.close()
 
     async def on_command_error(self, ctx: commands.Context, error: commands.CommandError):
         if hasattr(ctx.command, "on_error"):

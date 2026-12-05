@@ -39,13 +39,15 @@ class HelpSelect(discord.ui.Select):
         if interaction.user.id != self.author_id:
             return await interaction.response.send_message("Dit menu is niet van jou.", ephemeral=True)
         cog = self.bot.get_cog(self.values[0])
+        if cog is None:
+            return await interaction.response.send_message("Deze categorie is niet meer beschikbaar.", ephemeral=True)
         lines = []
         for cmd in cog.walk_commands():
             if cmd.hidden:
                 continue
             desc = (cmd.help or cmd.short_doc or "").split("\n")[0]
             lines.append(f"`{self.prefix}{cmd.qualified_name}` — {desc}")
-        e = embed("\n".join(lines) or "Geen commands.", title=CATEGORY_NAMES[self.values[0]])
+        e = embed(("\n".join(lines) or "Geen commands.")[:4096], title=CATEGORY_NAMES[self.values[0]])
         e.set_footer(text=f"{len(lines)} commands • {self.prefix}help <command> voor details")
         await interaction.response.edit_message(embed=e)
 

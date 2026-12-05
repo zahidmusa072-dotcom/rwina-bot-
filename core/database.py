@@ -180,7 +180,9 @@ class Database:
         self._cache: dict[int, dict] = {}
 
     async def connect(self):
-        os.makedirs(os.path.dirname(self.path), exist_ok=True)
+        folder = os.path.dirname(self.path)
+        if folder:
+            os.makedirs(folder, exist_ok=True)
         self.conn = await aiosqlite.connect(self.path)
         self.conn.row_factory = aiosqlite.Row
         await self.conn.executescript(SCHEMA)
@@ -188,7 +190,8 @@ class Database:
 
     async def close(self):
         if self.conn:
-            await self.conn.close()
+            conn, self.conn = self.conn, None
+            await conn.close()
 
     # ---------- generic helpers ----------
     async def execute(self, sql: str, *args):

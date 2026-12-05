@@ -1,10 +1,13 @@
 """Staff level systeem: promotie bij activiteit, demotie bij inactiviteit."""
+import logging
 import time
 
 import discord
 from discord.ext import commands, tasks
 
 from core.utils import embed, err, fmt_duration, now, ok
+
+log = logging.getLogger("staff")
 
 SETTING_KEYS = {
     "promote": ("promote_points", int, "Punten nodig voor promotie per periode"),
@@ -24,10 +27,23 @@ class Staff(commands.Cog):
         self.bot = bot
         self.msg_cooldown: dict[tuple[int, int], float] = {}
         self.voice_start: dict[tuple[int, int], float] = {}
+
+    async def cog_load(self):
         self.loop.start()
 
-    def cog_unload(self):
+    async def cog_unload(self):
         self.loop.cancel()
+
+    async def cog_check(self, ctx: commands.Context) -> bool:
+        # guild_only op de group geldt niet voor subcommands (invoke_without_command=True)
+        if ctx.guild is None:
+            raise commands.NoPrivateMessage()
+        return True
+
+    @staticmethod
+    def can_give(author: discord.Member, role: discord.Role) -> bool:
+        """Mag author deze rol (via de bot) laten uitdelen? Voorkomt dat iemand zichzelf/anderen boven zijn eigen rol zet."""
+        return author.id == author.guild.owner_id or role < author.top_role
 
     # ---------------- helpers ----------------
     @staticmethod
@@ -105,10 +121,12 @@ class Staff(commands.Cog):
         if member.bot:
             return
         s = (await self.bot.db.get(member.guild.id))["staff"]
+        key = (member.guild.id, member.id)
         if not s["enabled"] or not await self.is_staff(member, s):
+            # geen staff (meer) of systeem uit: lopende sessie vergeten, anders blijft hij eeuwig punten opbouwen
+            self.voice_start.pop(key, None)
             return
         was, is_ = self._voice_active(before, member.guild), self._voice_active(after, member.guild)
-        key = (member.guild.id, member.id)
         if was and not is_:
             await self._flush_voice(member, restart=False)
         elif is_ and key not in self.voice_start:
@@ -118,20 +136,35 @@ class Staff(commands.Cog):
     @tasks.loop(minutes=10)
     async def loop(self):
         for guild in self.bot.guilds:
-            data = await self.bot.db.get(guild.id)
-            s = data["staff"]
-            if not s["enabled"]:
+            try:
+                await self._tick_guild(guild)
+            except Exception:
+                # één kapotte server mag de loop niet voor alle servers stoppen
+                log.exception("Staff loop fout in guild %s", guild.id)
+
+    async def _tick_guild(self, guild: discord.Guild):
+        data = await self.bot.db.get(guild.id)
+        s = data["staff"]
+        if not s["enabled"]:
+            for key in [k for k in self.voice_start if k[0] == guild.id]:
+                self.voice_start.pop(key, None)
+            return
+        # lopende voice sessies wegschrijven
+        for (gid, uid) in list(self.voice_start):
+            if gid != guild.id:
                 continue
-            # lopende voice sessies wegschrijven
-            for (gid, uid) in list(self.voice_start):
-                if gid == guild.id and (m := guild.get_member(uid)):
-                    await self._flush_voice(m, restart=True)
-            if not s["last_evaluation"]:
-                s["last_evaluation"] = now()
-                await self.bot.db.save(guild.id, data)
+            m = guild.get_member(uid)
+            if m is None:
+                self.voice_start.pop((gid, uid), None)
                 continue
-            if now() - int(s["last_evaluation"]) >= int(s["period_days"]) * 86400:
-                await self.evaluate(guild)
+            still_active = self._voice_active(m.voice, guild) and await self.is_staff(m, s)
+            await self._flush_voice(m, restart=still_active)
+        if not s["last_evaluation"]:
+            s["last_evaluation"] = now()
+            await self.bot.db.save(guild.id, data)
+            return
+        if now() - int(s["last_evaluation"]) >= max(1, int(s["period_days"])) * 86400:
+            await self.evaluate(guild)
 
     @loop.before_loop
     async def before(self):
@@ -142,8 +175,13 @@ class Staff(commands.Cog):
         old_idx = self.rank_index(member, ranks)
         old_role = member.guild.get_role(ranks[old_idx]) if old_idx >= 0 else None
         new_role = member.guild.get_role(ranks[new_idx]) if new_idx is not None and new_idx >= 0 else None
+        if new_idx is not None and new_idx >= 0 and new_role is None:
+            return False  # rang-rol bestaat niet meer: niet alle staff rollen weghalen
+        remove = [r for r in member.roles if r.id in ranks and r != new_role]
+        # eerst controleren of de bot alles mag; anders zou hij de oude rol weghalen en de nieuwe niet kunnen geven
+        if any(not r.is_assignable() for r in remove) or (new_role and not new_role.is_assignable()):
+            return False
         try:
-            remove = [r for r in member.roles if r.id in ranks and r != new_role]
             if remove:
                 await member.remove_roles(*remove, reason=f"Staff {action}: {reason}")
             if new_role and new_role not in member.roles:
@@ -247,6 +285,10 @@ class Staff(commands.Cog):
     @commands.has_permissions(administrator=True)
     async def s_rank_add(self, ctx, role: discord.Role, position: int = None):
         """Voeg een rang toe (standaard bovenaan). Positie 1 = laagste."""
+        if role.is_default() or role.managed:
+            return await ctx.send(embed=err("Deze rol kan niet als rang gebruikt worden."))
+        if not self.can_give(ctx.author, role):
+            return await ctx.send(embed=err("Je kunt geen rang toevoegen die gelijk of hoger is dan je eigen hoogste rol."))
         data = await self.bot.db.get(ctx.guild.id)
         ranks = data["staff"]["ranks"]
         if role.id in ranks:
@@ -275,7 +317,8 @@ class Staff(commands.Cog):
         if key not in SETTING_KEYS:
             return await ctx.send(embed=err("Geldige keys: " + ", ".join(f"`{k}`" for k in SETTING_KEYS)))
         field, cast, desc = SETTING_KEYS[key]
-        await self.bot.db.update(ctx.guild.id, "staff", **{field: cast(max(0, value))})
+        value = max(1 if field == "period_days" else 0, value)
+        await self.bot.db.update(ctx.guild.id, "staff", **{field: cast(value)})
         await ctx.send(embed=ok(f"{desc}: **{value}**"))
 
     @staff.command(name="log")
@@ -371,7 +414,13 @@ class Staff(commands.Cog):
         idx = self.rank_index(member, s["ranks"])
         if idx >= len(s["ranks"]) - 1:
             return await ctx.send(embed=err("Deze persoon heeft al de hoogste rang."))
-        await self.change_rank(member, s, idx + 1, "promotie", 0, f"{reason} (door {ctx.author})")
+        new_role = ctx.guild.get_role(s["ranks"][idx + 1])
+        if new_role is None:
+            return await ctx.send(embed=err("De volgende rang-rol bestaat niet meer. Pas de ladder aan."))
+        if not self.can_give(ctx.author, new_role):
+            return await ctx.send(embed=err("Je kunt niemand promoveren naar een rol die gelijk of hoger is dan je eigen hoogste rol."))
+        if not await self.change_rank(member, s, idx + 1, "promotie", 0, f"{reason} (door {ctx.author})"):
+            return await ctx.send(embed=err("Promoveren mislukt: check of mijn rol boven alle staff rollen staat."))
         await ctx.send(embed=ok(f"{member.mention} gepromoveerd."))
 
     @staff.command(name="demote")
@@ -382,7 +431,10 @@ class Staff(commands.Cog):
         idx = self.rank_index(member, s["ranks"])
         if idx < 0:
             return await ctx.send(embed=err("Deze persoon is geen staff."))
-        await self.change_rank(member, s, idx - 1 if idx > 0 else None, "demotie", 0, f"{reason} (door {ctx.author})")
+        if not self.can_give(ctx.author, ctx.guild.get_role(s["ranks"][idx])):
+            return await ctx.send(embed=err("Je kunt niemand demoveren met een rang die gelijk of hoger is dan je eigen hoogste rol."))
+        if not await self.change_rank(member, s, idx - 1 if idx > 0 else None, "demotie", 0, f"{reason} (door {ctx.author})"):
+            return await ctx.send(embed=err("Demoveren mislukt: check of mijn rol boven alle staff rollen staat."))
         await ctx.send(embed=ok(f"{member.mention} gedemoveerd."))
 
     @staff.command(name="evaluate")
