@@ -1,7 +1,9 @@
 """Giveaways met 🎉 reactie (zoals in het voorbeeld): start, end, reroll, list."""
+import asyncio
 import json
 import logging
 import random
+import time
 
 import discord
 from discord.ext import commands, tasks
@@ -10,6 +12,10 @@ from core.utils import embed, err, now, ok, parse_duration
 
 EMOJI = "🎉"
 log = logging.getLogger("giveaways")
+
+COUNTDOWN = 10  # seconden live aftellen vóór de trekking
+COUNTDOWN_STEPS = (10, 7, 5, 3, 1)  # momenten (sec. voor het einde) waarop het bericht wordt bijgewerkt
+LOOKAHEAD = 25  # checker (elke 15s) plant aftellingen in voor giveaways die binnen zoveel seconden eindigen
 
 
 def active_embed(prize: str, host: str, ends_at: int, winners: int, required_role: int | None) -> discord.Embed:
@@ -22,6 +28,31 @@ def active_embed(prize: str, host: str, ends_at: int, winners: int, required_rol
     if required_role:
         desc += f"\n**Required role**: <@&{required_role}>"
     return discord.Embed(title=prize, description=desc, color=0x2B2D31)
+
+
+def progress_bar(left: int, total: int = COUNTDOWN, size: int = 10) -> str:
+    filled = max(0, min(size, round(size * left / total)))
+    return "▰" * filled + "▱" * (size - filled)
+
+
+def countdown_embed(prize: str, host: str, ends_at: int, winners: int, required_role: int | None, left: int) -> discord.Embed:
+    desc = (
+        f"# ⏳ Nog {left} {'seconde' if left == 1 else 'seconden'}!\n"
+        f"Trekking <t:{ends_at}:R>\n"
+        f"{progress_bar(left)}\n\n"
+        f"React with {EMOJI} to enter!\n"
+        f"**Winners**: {winners}\n"
+        f"**Hosted by**: {host}"
+    )
+    if required_role:
+        desc += f"\n**Required role**: <@&{required_role}>"
+    return discord.Embed(title=prize, description=desc, color=0xF0B232)
+
+
+async def _sleep_until(ts: float):
+    delay = ts - time.time()
+    if delay > 0:
+        await asyncio.sleep(delay)
 
 
 def ended_embed(prize: str, host: str, ends_at: int, entries: int, winner_ids: list[int]) -> discord.Embed:
@@ -51,10 +82,17 @@ class Giveaways(commands.Cog):
 
     def __init__(self, bot):
         self.bot = bot
+        # message_id -> lopende aftel-taak; lock zorgt dat ,gend nooit midden in een countdown-edit ingrijpt
+        self.countdowns: dict[int, asyncio.Task] = {}
+        self._cd_locks: dict[int, asyncio.Lock] = {}
         self.checker.start()
 
     def cog_unload(self):
         self.checker.cancel()
+        for task in self.countdowns.values():
+            task.cancel()
+        self.countdowns.clear()
+        self._cd_locks.clear()
 
     async def cog_check(self, ctx):
         if not ctx.guild:
@@ -69,12 +107,99 @@ class Giveaways(commands.Cog):
     # ---------------- core ----------------
     @tasks.loop(seconds=15)
     async def checker(self):
-        for row in await self.bot.db.fetchall("SELECT * FROM giveaways WHERE ended=0 AND ends_at<=?", now()):
+        t = now()
+        for row in await self.bot.db.fetchall("SELECT * FROM giveaways WHERE ended=0 AND ends_at<=?", t + LOOKAHEAD):
+            if row["message_id"] in self.countdowns:
+                continue  # de aftel-taak beëindigt deze giveaway zelf
+            if row["ends_at"] > t:
+                self.schedule_countdown(row["message_id"], row["ends_at"])
+                continue
             # Eén kapotte giveaway mag de hele loop niet laten crashen (tasks.loop stopt bij een exception).
             try:
                 await self.end_giveaway(row)
             except Exception:
                 log.exception("Giveaway %s beëindigen mislukt", row["message_id"])
+
+    # ---------------- countdown ----------------
+    def schedule_countdown(self, message_id: int, ends_at: int, show: bool = True):
+        """Plan de laatste 10 seconden (live aftellen) + het beëindigen op exact ends_at."""
+        if message_id in self.countdowns:
+            return
+        self._cd_locks[message_id] = asyncio.Lock()
+        self.countdowns[message_id] = asyncio.create_task(
+            self._countdown(message_id, ends_at, show), name=f"giveaway-countdown-{message_id}"
+        )
+
+    async def stop_countdown(self, message_id: int):
+        """Stop een lopende aftelling (bv. bij ,gend of ,gcancel) zonder dat een edit half verstuurd is."""
+        task = self.countdowns.get(message_id)
+        if not task or task is asyncio.current_task():
+            return
+        lock = self._cd_locks.get(message_id)
+        if lock:
+            async with lock:
+                if self.countdowns.get(message_id) is task:
+                    self.countdowns.pop(message_id, None)
+                    task.cancel()
+        else:
+            self.countdowns.pop(message_id, None)
+            task.cancel()
+
+    async def _show_countdown(self, message_id: int, ends_at: int, task: asyncio.Task, lock: asyncio.Lock):
+        for left in COUNTDOWN_STEPS:
+            at = ends_at - left
+            if time.time() > at + 0.75:
+                continue  # dit moment is al voorbij (bv. kort na een herstart)
+            await _sleep_until(at)
+            async with lock:
+                if self.countdowns.get(message_id) is not task:
+                    return
+                row = await self.bot.db.fetchone("SELECT * FROM giveaways WHERE message_id=?", message_id)
+                if not row or row["ended"]:
+                    return
+                guild = self.bot.get_guild(row["guild_id"])
+                channel = guild.get_channel(row["channel_id"]) if guild else None
+                if not channel:
+                    return
+                e = countdown_embed(row["prize"], self.host_name(guild, row["host_id"]), ends_at, row["winners"],
+                                    row["required_role"], left)
+                try:
+                    await channel.get_partial_message(message_id).edit(embed=e)
+                except discord.HTTPException as ex:
+                    log.debug("Countdown edit voor giveaway %s mislukt: %s", message_id, ex)
+                    return  # bericht weg of geen rechten: niet meer aftellen, wel straks beëindigen
+
+    async def _countdown(self, message_id: int, ends_at: int, show: bool):
+        task = asyncio.current_task()
+        lock = self._cd_locks[message_id]
+        try:
+            if show:
+                try:
+                    await self._show_countdown(message_id, ends_at, task, lock)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    # Een fout in het aftellen mag het beëindigen nooit tegenhouden.
+                    log.exception("Countdown voor giveaway %s mislukt", message_id)
+            await _sleep_until(ends_at)
+            async with lock:
+                if self.countdowns.get(message_id) is not task:
+                    return  # gestopt door ,gend/,gcancel
+                # Vanaf hier niet meer annuleerbaar via stop_countdown; end_giveaway is zelf atomisch.
+                self.countdowns.pop(message_id, None)
+            row = await self.bot.db.fetchone("SELECT * FROM giveaways WHERE message_id=?", message_id)
+            if row and not row["ended"]:
+                await self.end_giveaway(row)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            # Lukte het niet, dan pakt de checker (ended=0, ends_at verstreken) het bij de volgende ronde op.
+            log.exception("Giveaway %s beëindigen na countdown mislukt", message_id)
+        finally:
+            if self.countdowns.get(message_id) is task:
+                self.countdowns.pop(message_id, None)
+            if message_id not in self.countdowns:
+                self._cd_locks.pop(message_id, None)
 
     @checker.before_loop
     async def before(self):
@@ -104,6 +229,8 @@ class Giveaways(commands.Cog):
         guild = self.bot.get_guild(row["guild_id"])
         channel = guild.get_channel(row["channel_id"]) if guild else None
         if not reroll:
+            # Handmatig beëindigen (,gend of dashboard) tijdens een aftelling: stop die eerst.
+            await self.stop_countdown(row["message_id"])
             # Atomisch: voorkomt dat de checker en ,gend dezelfde giveaway tegelijk beëindigen.
             cur = await self.bot.db.execute("UPDATE giveaways SET ended=1 WHERE message_id=? AND ended=0", row["message_id"])
             if not cur.rowcount:
@@ -146,6 +273,9 @@ class Giveaways(commands.Cog):
             "INSERT INTO giveaways (message_id, guild_id, channel_id, host_id, prize, winners, ends_at, required_role) VALUES (?,?,?,?,?,?,?,?)",
             msg.id, channel.guild.id, channel.id, host.id, prize, winners, ends, required_role,
         )
+        if seconds <= LOOKAHEAD:
+            # Te kort voor de checker: direct inplannen. Korter dan 10s = zonder aftellen gewoon beëindigen.
+            self.schedule_countdown(msg.id, ends, show=seconds >= COUNTDOWN)
         return msg
 
     @commands.Cog.listener()
@@ -230,6 +360,7 @@ class Giveaways(commands.Cog):
         row = await self._resolve(ctx, message_id)
         if not row:
             return await ctx.send(embed=err("Giveaway niet gevonden."))
+        await self.stop_countdown(row["message_id"])
         await self.bot.db.execute("DELETE FROM giveaways WHERE message_id=?", row["message_id"])
         ch = ctx.guild.get_channel(row["channel_id"])
         if ch:

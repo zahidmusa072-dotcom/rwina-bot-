@@ -5,6 +5,7 @@ from datetime import timedelta
 import discord
 from discord.ext import commands
 
+from core.confirm import confirm
 from core.utils import can_act_on, embed, err, fmt_duration, hierarchy_check, now, ok, parse_duration
 
 
@@ -53,6 +54,33 @@ class Moderation(commands.Cog):
         except discord.HTTPException:
             pass
 
+    async def ask(self, ctx, text: str, *, delete: bool = False) -> bool:
+        """Bevestiging (10 sec) voor zware acties, tenzij uitgezet met ,modconfirm off."""
+        if not (await self.bot.db.get(ctx.guild.id)).get("mod_confirm", True):
+            return True
+        return await confirm(ctx, text, 10, delete=delete)
+
+    @staticmethod
+    def _reason(reason: str | None) -> str:
+        return f"\nReden: {reason[:300]}" if reason else ""
+
+    @commands.command(aliases=["modconfirmation"])
+    @commands.guild_only()
+    @commands.has_permissions(manage_guild=True)
+    async def modconfirm(self, ctx, state: str = None):
+        """Bevestiging voor ban/softban/kick/purge aan of uit: ,modconfirm on|off"""
+        if state is None:
+            cur = (await self.bot.db.get(ctx.guild.id)).get("mod_confirm", True)
+            return await ctx.send(embed=embed(
+                f"Bevestiging voor ban/softban/kick/purge staat **{'aan' if cur else 'uit'}**.\n"
+                f"Wijzig met `{ctx.clean_prefix}modconfirm on|off`."
+            ))
+        value = {"on": True, "aan": True, "off": False, "uit": False}.get(state.lower())
+        if value is None:
+            return await ctx.send(embed=err(f"Gebruik `{ctx.clean_prefix}modconfirm on` of `{ctx.clean_prefix}modconfirm off`."))
+        await self.bot.db.update(ctx.guild.id, mod_confirm=value)
+        await ctx.send(embed=ok(f"Bevestiging voor moderatie-acties staat nu **{'aan' if value else 'uit'}**."))
+
     async def dm(self, user: discord.abc.User, guild: discord.Guild, action: str, reason: str | None):
         try:
             await user.send(embed=embed(f"Je bent **{action}** in **{guild.name}**.\nReden: {reason or 'Geen reden'}"))
@@ -68,6 +96,8 @@ class Moderation(commands.Cog):
         """Ban een gebruiker (ook als die niet in de server is)."""
         member = ctx.guild.get_member(user.id)
         if member and not await hierarchy_check(ctx, member):
+            return
+        if not await self.ask(ctx, f"Weet je zeker dat je **{user}** (`{user.id}`) wilt **verbannen**?{self._reason(reason)}"):
             return
         await self.dm(user, ctx.guild, "verbannen", reason)
         await ctx.guild.ban(user, reason=f"{ctx.author}: {reason or 'geen reden'}", delete_message_seconds=0)
@@ -95,6 +125,8 @@ class Moderation(commands.Cog):
         """Ban + direct unban om berichten te verwijderen."""
         if not await hierarchy_check(ctx, member):
             return
+        if not await self.ask(ctx, f"Weet je zeker dat je **{member}** wilt **softbannen**? Hun berichten van de afgelopen 7 dagen worden verwijderd.{self._reason(reason)}"):
+            return
         await ctx.guild.ban(member, reason=f"softban door {ctx.author}", delete_message_seconds=7 * 86400)
         await ctx.guild.unban(member, reason="softban")
         await ctx.send(embed=ok(f"**{member}** is gesoftbanned."))
@@ -107,6 +139,8 @@ class Moderation(commands.Cog):
     async def kick(self, ctx, member: discord.Member, *, reason: str = None):
         """Kick een lid."""
         if not await hierarchy_check(ctx, member):
+            return
+        if not await self.ask(ctx, f"Weet je zeker dat je **{member}** wilt **kicken**?{self._reason(reason)}"):
             return
         await self.dm(member, ctx.guild, "gekickt", reason)
         await member.kick(reason=f"{ctx.author}: {reason or 'geen reden'}")
@@ -207,28 +241,43 @@ class Moderation(commands.Cog):
     async def purge(self, ctx, amount: int = 10, member: discord.Member = None):
         """Verwijder berichten. ,purge 50 [@user]"""
         amount = max(1, min(amount, 1000))
-        await ctx.message.delete()
+        what = f"de laatste **{amount}** berichten van **{member}**" if member else f"de laatste **{amount}** berichten (behalve gepinde)"
         check = (lambda m: m.author.id == member.id) if member else (lambda m: not m.pinned)
-        deleted = await ctx.channel.purge(limit=amount, check=check)
-        await ctx.send(embed=ok(f"{len(deleted)} berichten verwijderd."), delete_after=4)
+        await self._purge(ctx, amount, check, what, "berichten")
+
+    async def _purge(self, ctx, amount: int, check, what: str, noun: str):
+        """Bevestig, verwijder prompt + command bericht en purge alleen berichten van vóór het command.
+
+        Zo telt de bevestigingsprompt (of iets dat tijdens het wachten gestuurd wordt) niet mee in het aantal.
+        """
+        if not await self.ask(ctx, f"Weet je zeker dat je {what} in {ctx.channel.mention} wilt verwijderen?", delete=True):
+            return
+        try:
+            await ctx.message.delete()
+        except discord.HTTPException:
+            pass
+        deleted = await ctx.channel.purge(limit=amount, check=check, before=ctx.message)
+        await ctx.send(embed=ok(f"{len(deleted)} {noun} verwijderd."), delete_after=4)
 
     @purge.command(name="bots")
     @commands.has_permissions(manage_messages=True)
     @commands.bot_has_permissions(manage_messages=True)
     async def purge_bots(self, ctx, amount: int = 50):
         """Verwijder berichten van bots."""
-        await ctx.message.delete()
-        deleted = await ctx.channel.purge(limit=max(1, min(amount, 1000)), check=lambda m: m.author.bot)
-        await ctx.send(embed=ok(f"{len(deleted)} bot-berichten verwijderd."), delete_after=4)
+        amount = max(1, min(amount, 1000))
+        await self._purge(ctx, amount, lambda m: m.author.bot, f"bot-berichten uit de laatste **{amount}** berichten", "bot-berichten")
 
     @purge.command(name="contains")
     @commands.has_permissions(manage_messages=True)
     @commands.bot_has_permissions(manage_messages=True)
     async def purge_contains(self, ctx, amount: int, *, text: str):
         """Verwijder berichten die bepaalde tekst bevatten."""
-        await ctx.message.delete()
-        deleted = await ctx.channel.purge(limit=max(1, min(amount, 1000)), check=lambda m: text.lower() in m.content.lower())
-        await ctx.send(embed=ok(f"{len(deleted)} berichten verwijderd."), delete_after=4)
+        amount = max(1, min(amount, 1000))
+        needle = text.lower()
+        await self._purge(
+            ctx, amount, lambda m: needle in m.content.lower(),
+            f"berichten met \"{discord.utils.escape_markdown(text[:100])}\" uit de laatste **{amount}** berichten", "berichten",
+        )
 
     # ---------------- channels ----------------
     @commands.command()

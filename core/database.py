@@ -10,9 +10,11 @@ from . import config
 
 DEFAULT_SETTINGS: dict[str, Any] = {
     "prefix": config.DEFAULT_PREFIX,
+    "prefixes": [],  # extra prefixes naast de hoofdprefix
     "modlog_channel": None,
     "jail_role": None,
     "jail_channel": None,
+    "mod_confirm": True,  # ban/kick/softban/purge eerst laten bevestigen (10 sec)
     "verify": {
         "enabled": False,
         "channel": None,
