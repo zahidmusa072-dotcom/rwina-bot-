@@ -114,3 +114,13 @@ DANGEROUS_PERMS = (
 
 def has_dangerous_perms(perms: discord.Permissions) -> bool:
     return any(getattr(perms, p) for p in DANGEROUS_PERMS)
+
+
+def all_prefixes(settings: dict) -> list[str]:
+    """Alle prefixes van een server: de hoofdprefix + extra's, ook in hoofd/kleine letters."""
+    out: list[str] = []
+    for p in [settings.get("prefix") or config.DEFAULT_PREFIX, *settings.get("prefixes", [])]:
+        for v in (p, p.lower(), p.upper()):
+            if v and v not in out:
+                out.append(v)
+    return sorted(out, key=len, reverse=True)  # langste eerst, zodat "!!" niet als "!" wordt gelezen

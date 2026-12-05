@@ -78,9 +78,14 @@ class Core(commands.Cog):
                 e.add_field(name="Subcommands", value=subs[:1024] or "-", inline=False)
             return await ctx.send(embed=e)
 
+        if ctx.guild:
+            settings = await self.bot.db.get(ctx.guild.id)
+            prefixes = " ".join(f"`{p}`" for p in [settings["prefix"], *settings.get("prefixes", [])])
+        else:
+            prefixes = f"`{config.DEFAULT_PREFIX}`"
         e = embed(
-            f"Prefix: `{prefix}` • Kies hieronder een categorie.\n"
-            f"Gebruik `{prefix}help <command>` voor details.",
+            f"Prefixes: {prefixes} of {self.bot.user.mention}\n"
+            f"Kies hieronder een categorie • `{prefix}help <command>` voor details",
             title=f"{self.bot.user.name} — help",
         )
         for cog, label in CATEGORY_NAMES.items():
@@ -100,18 +105,68 @@ class Core(commands.Cog):
         """Toon de latency van de bot."""
         await ctx.send(embed=embed(f"🏓 **{round(self.bot.latency * 1000)}ms**"))
 
-    @commands.command()
+    @commands.group(invoke_without_command=True, aliases=["prefixes"])
     @commands.guild_only()
-    @commands.has_permissions(manage_guild=True)
     async def prefix(self, ctx, new_prefix: str = None):
-        """Bekijk of wijzig de prefix."""
-        if not new_prefix:
-            s = await self.bot.db.get(ctx.guild.id)
-            return await ctx.send(embed=embed(f"Huidige prefix: `{s['prefix']}`"))
-        if len(new_prefix) > 5:
-            return await ctx.send(embed=err("Prefix mag maximaal 5 tekens zijn."))
-        await self.bot.db.update(ctx.guild.id, prefix=new_prefix)
-        await ctx.send(embed=ok(f"Prefix gewijzigd naar `{new_prefix}`"))
+        """Bekijk alle prefixes, of zet de hoofdprefix: ,prefix !"""
+        if new_prefix:
+            return await self.prefix_set(ctx, new_prefix)
+        s = await self.bot.db.get(ctx.guild.id)
+        extra = s.get("prefixes", [])
+        lines = [f"**Hoofdprefix** · `{s['prefix']}`",
+                 "**Extra** · " + (" ".join(f"`{p}`" for p in extra) or "geen"),
+                 f"**Altijd** · {self.bot.user.mention} (mention)"]
+        e = embed("\n".join(lines), title="⌨️ Prefixes")
+        e.set_footer(text=f"{s['prefix']}prefix set <p> • {s['prefix']}prefix add <p> • {s['prefix']}prefix remove <p>")
+        await ctx.send(embed=e)
+
+    @staticmethod
+    def _valid_prefix(p: str) -> str | None:
+        if not p or len(p) > 5 or any(c.isspace() for c in p):
+            return "Een prefix is 1 tot 5 tekens zonder spaties."
+        if p.startswith(("<@", "<#", "@")):
+            return "Gebruik geen mention als prefix."
+        return None
+
+    @prefix.command(name="set")
+    @commands.has_permissions(manage_guild=True)
+    async def prefix_set(self, ctx, new_prefix: str):
+        """Zet de hoofdprefix."""
+        if problem := self._valid_prefix(new_prefix):
+            return await ctx.send(embed=err(problem))
+        data = await self.bot.db.get(ctx.guild.id)
+        data["prefix"] = new_prefix
+        data["prefixes"] = [p for p in data.get("prefixes", []) if p != new_prefix]
+        await self.bot.db.save(ctx.guild.id, data)
+        await ctx.send(embed=ok(f"Hoofdprefix is nu `{new_prefix}`"))
+
+    @prefix.command(name="add")
+    @commands.has_permissions(manage_guild=True)
+    async def prefix_add(self, ctx, new_prefix: str):
+        """Voeg een extra prefix toe (max 5)."""
+        if problem := self._valid_prefix(new_prefix):
+            return await ctx.send(embed=err(problem))
+        data = await self.bot.db.get(ctx.guild.id)
+        extra = data.setdefault("prefixes", [])
+        if new_prefix == data["prefix"] or new_prefix in extra:
+            return await ctx.send(embed=err(f"`{new_prefix}` werkt al."))
+        if len(extra) >= 5:
+            return await ctx.send(embed=err("Maximaal 5 extra prefixes."))
+        extra.append(new_prefix)
+        await self.bot.db.save(ctx.guild.id, data)
+        await ctx.send(embed=ok(f"`{new_prefix}` werkt nu ook. Prefixes: " + " ".join(f"`{p}`" for p in [data['prefix'], *extra])))
+
+    @prefix.command(name="remove", aliases=["del", "delete"])
+    @commands.has_permissions(manage_guild=True)
+    async def prefix_remove(self, ctx, old_prefix: str):
+        """Verwijder een extra prefix."""
+        data = await self.bot.db.get(ctx.guild.id)
+        extra = data.setdefault("prefixes", [])
+        if old_prefix not in extra:
+            return await ctx.send(embed=err(f"`{old_prefix}` is geen extra prefix." + (" De hoofdprefix verander je met `prefix set`." if old_prefix == data["prefix"] else "")))
+        extra.remove(old_prefix)
+        await self.bot.db.save(ctx.guild.id, data)
+        await ctx.send(embed=ok(f"`{old_prefix}` verwijderd."))
 
     @commands.command()
     @commands.guild_only()

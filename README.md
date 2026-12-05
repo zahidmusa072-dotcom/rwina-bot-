@@ -104,6 +104,12 @@ docker run -d --name mijnbot --env-file .env -p 8080:8080 -v $(pwd)/data:/app/da
 - **Whisper**: zet `OPENAI_API_KEY` (Whisper API), of draai lokaal met `pip install faster-whisper`.
 - **Instagram reposts**: Instagram vraagt soms om in te loggen. Exporteer dan je cookies als `cookies.txt` en zet het pad in `YTDLP_COOKIES`.
 
+## Nieuw: design, prefixes en countdowns
+
+- **Modern design:** alle berichten gebruiken de nieuwe Discord layout (Components V2): kaarten met een gekleurde rand, kopjes, scheidingslijnen en de knoppen eronder. Niet tevreden? Zet `MODERN_UI=false` in `.env` voor de klassieke embeds.
+- **Prefixes:** de hoofdprefix (standaard `,`), tot 5 extra prefixes (`,prefix add !`), en een mention van de bot werken altijd. Commands zijn niet hoofdlettergevoelig en `, help` (met spatie) werkt ook.
+- **Countdowns (10 sec):** blackjack (10 sec bedenktijd, daarna automatisch stand), 3-2-1 bij slots/coinflip/roulette, de laatste 10 sec van een giveaway tellen live af, `,ban`/`,kick`/`,softban`/`,purge` vragen 10 sec om bevestiging (`,modconfirm off` om uit te zetten) en captcha/rekensom bij verify moet binnen 10 sec.
+
 ## 4. Snel instellen in Discord
 
 ```
@@ -121,6 +127,7 @@ docker run -d --name mijnbot --env-file .env -p 8080:8080 -v $(pwd)/data:/app/da
 ,ai channel #general   ,ai chance 1
 ,casino channel #casino   ,casino daily 500   ,casino maxbet 10000
 ,casino emoji cherry :jouwemoji:        → eigen plaatjes in de gokkast
+,prefix add !                            → ! werkt nu ook naast ,
 ,help                                    → alles
 ```
 

@@ -33,7 +33,10 @@ YTDLP_COOKIES = os.getenv("YTDLP_COOKIES", "")
 
 DB_PATH = os.getenv("DB_PATH", os.path.join(os.path.dirname(os.path.dirname(__file__)), "data", "bot.db"))
 
-COLOR = 0x2B2D31
-COLOR_OK = 0x57F287
-COLOR_ERR = 0xED4245
-COLOR_WARN = 0xFEE75C
+MODERN_UI = _bool("MODERN_UI", True)  # nieuwe Discord layout (Components V2); false = klassieke embeds
+
+# kleurenpalet (accentkleur van de kaarten)
+COLOR = 0x8B5CF6  # violet
+COLOR_OK = 0x22C55E
+COLOR_ERR = 0xF43F5E
+COLOR_WARN = 0xF59E0B

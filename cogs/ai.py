@@ -9,7 +9,7 @@ import discord
 from discord.ext import commands
 
 from core import config
-from core.utils import embed, err, ok
+from core.utils import all_prefixes, embed, err, ok
 
 # Modellen die server-side refusal fallbacks ondersteunen
 FALLBACK_MODELS = {"claude-opus-5-5", "claude-opus-5", "claude-sonnet-5-5", "claude-fable-5-1", "claude-fable-5-2"}
@@ -142,7 +142,7 @@ class AIChat(commands.Cog):
         if message.author.bot:
             return
         data = await self.bot.db.get(message.guild.id)
-        if message.content.startswith(data["prefix"]):
+        if message.content.startswith(tuple(all_prefixes(data))):
             return
         self.observed[message.guild.id].append(f"{name}: {content}")
         self.observed_count[message.guild.id] += 1

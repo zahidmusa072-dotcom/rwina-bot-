@@ -4,10 +4,12 @@ import sys
 
 import discord
 from discord.ext import commands
+from discord.ext.commands.core import _CaseInsensitiveDict
 
 from core import config
+from core import ui
 from core.database import Database
-from core.utils import err
+from core.utils import all_prefixes, err
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(name)s | %(message)s")
 log = logging.getLogger("bot")
@@ -33,11 +35,13 @@ async def get_prefix(bot: "Bot", message: discord.Message):
     if not message.guild:
         return commands.when_mentioned_or(config.DEFAULT_PREFIX)(bot, message)
     settings = await bot.db.get(message.guild.id)
-    return commands.when_mentioned_or(settings["prefix"])(bot, message)
+    return commands.when_mentioned_or(*all_prefixes(settings))(bot, message)
 
 
 class Bot(commands.Bot):
     def __init__(self):
+        if config.MODERN_UI:
+            ui.install()
         intents = discord.Intents.default()
         intents.members = True
         intents.message_content = True
@@ -49,6 +53,7 @@ class Bot(commands.Bot):
             intents=intents,
             help_command=None,
             case_insensitive=True,
+            strip_after_prefix=True,  # ', help' werkt ook
             owner_ids=config.OWNER_IDS or None,
             allowed_mentions=discord.AllowedMentions(everyone=False, roles=False, replied_user=False),
         )
@@ -60,6 +65,11 @@ class Bot(commands.Bot):
         for cog in COGS:
             await self.load_extension(cog)
             log.info("Cog geladen: %s", cog)
+        # ook subcommands hoofdletterongevoelig (,Ticket Setup)
+        for cmd in self.walk_commands():
+            if isinstance(cmd, commands.Group) and not cmd.case_insensitive:
+                cmd.case_insensitive = True
+                cmd.all_commands = _CaseInsensitiveDict(cmd.all_commands)
         if config.DASHBOARD_ENABLED:
             from dashboard.server import Dashboard
 

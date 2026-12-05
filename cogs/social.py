@@ -14,7 +14,7 @@ import discord
 from discord.ext import commands
 
 from core import config
-from core.utils import err, human_number, ok
+from core.utils import all_prefixes, err, human_number, ok
 
 log = logging.getLogger("social")
 
@@ -189,8 +189,7 @@ class Social(commands.Cog):
         s = (await self.bot.db.get(message.guild.id))["social"]
         if not s["reposter"] or (s["channels"] and message.channel.id not in s["channels"]):
             return
-        prefix = (await self.bot.db.get(message.guild.id))["prefix"]
-        if message.content.startswith(prefix):
+        if message.content.startswith(tuple(all_prefixes(await self.bot.db.get(message.guild.id)))):
             return
         url = match.group(0).rstrip(")>|")
         success = await self.repost(message, url)

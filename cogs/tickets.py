@@ -4,6 +4,7 @@ import io
 import discord
 from discord.ext import commands
 
+from core.ui import card_text
 from core.utils import embed, err, now, ok
 
 
@@ -13,6 +14,8 @@ async def build_transcript(channel: discord.TextChannel) -> io.BytesIO:
         content = m.content or ""
         if m.embeds:
             content += " " + " ".join(f"[embed: {e.title or ''} {e.description or ''}]" for e in m.embeds)
+        if m.flags.components_v2:
+            content += " " + card_text(m)
         if m.attachments:
             content += " " + " ".join(f"[bijlage: {a.url}]" for a in m.attachments)
         lines.append(f"[{m.created_at:%Y-%m-%d %H:%M}] {m.author} ({m.author.id}): {content.strip()}")

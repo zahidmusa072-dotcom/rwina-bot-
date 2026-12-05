@@ -9,6 +9,7 @@ import time
 import discord
 from discord.ext import commands
 
+from core import config
 from core.utils import embed, err, fmt_duration, ok
 
 # symbool: (standaard emoji, gewicht, multiplier bij 3 gelijk)
@@ -24,6 +25,8 @@ SYMBOLS = {
     "diamond": ("💎", 2, 150),
     "seven": ("7️⃣", 1, 500),
 }
+DECIDE_SECONDS = 10  # bedenktijd bij blackjack
+COUNTDOWN = ["3️⃣", "2️⃣", "1️⃣"]  # aftellen voor de uitslag
 PAIR_MULT = 1.75  # twee gelijke symbolen (RTP ≈ 92%)
 SUITS = ["♠️", "♥️", "♣️", "♦️"]
 RANKS = ["A", "2", "3", "4", "5", "6", "7", "8", "9", "10", "J", "Q", "K"]
@@ -55,7 +58,7 @@ def fmt_hand(hand, hide_second: bool = False) -> str:
 
 class BlackjackView(discord.ui.View):
     def __init__(self, cog: "Casino", ctx, bet: int, cfg: dict):
-        super().__init__(timeout=90)
+        super().__init__(timeout=DECIDE_SECONDS)
         self.cog, self.ctx, self.bet, self.cfg = cog, ctx, bet, cfg
         self.deck = [(r, s) for r in RANKS for s in SUITS] * 4
         random.shuffle(self.deck)
@@ -64,7 +67,7 @@ class BlackjackView(discord.ui.View):
         self.message: discord.Message | None = None
         self.done = False
 
-    def render(self, final: bool = False, result: str = "", color: int = 0x2B2D31) -> discord.Embed:
+    def render(self, final: bool = False, result: str = "", color: int = config.COLOR) -> discord.Embed:
         e = discord.Embed(title="🃏 Blackjack", color=color)
         e.add_field(name=f"Jij ({card_value(self.player)})", value=fmt_hand(self.player), inline=True)
         dealer_val = card_value(self.dealer) if final else "?"
@@ -72,6 +75,8 @@ class BlackjackView(discord.ui.View):
         e.add_field(name="Inzet", value=self.cog.money(self.bet, self.cfg), inline=False)
         if result:
             e.add_field(name="Resultaat", value=result, inline=False)
+        else:
+            e.add_field(name="⏳ Tijd", value=f"Kies <t:{int(time.time()) + DECIDE_SECONDS}:R>, anders sta je automatisch", inline=False)
         e.set_author(name=self.ctx.author.display_name, icon_url=self.ctx.author.display_avatar.url)
         return e
 
@@ -132,7 +137,7 @@ class BlackjackView(discord.ui.View):
         await self.finish(interaction)
 
     async def on_timeout(self):
-        await self.finish(None)  # automatisch 'stand' na 90 seconden
+        await self.finish(None)  # automatisch 'stand' als de 10 seconden om zijn
 
 
 class Casino(commands.Cog):
@@ -190,6 +195,15 @@ class Casino(commands.Cog):
 
     def release(self, ctx):
         self.playing.discard((ctx.guild.id, ctx.author.id))
+
+    async def countdown(self, ctx, title: str, text: str) -> discord.Message:
+        """3… 2… 1… voor de uitslag; geeft het bericht terug om de uitslag in te zetten."""
+        msg = await ctx.send(embed=embed(f"{text}\n## {COUNTDOWN[0]}", title=title))
+        for n in COUNTDOWN[1:]:
+            await asyncio.sleep(1)
+            await msg.edit(embed=embed(f"{text}\n## {n}", title=title))
+        await asyncio.sleep(1)
+        return msg
 
     async def place_bet(self, ctx, raw: str) -> int | None:
         """Leest de inzet (getal, 1k, 2.5m, all, half), checkt limieten en schrijft hem af."""
@@ -333,7 +347,7 @@ class Casino(commands.Cog):
             weights = [SYMBOLS[k][1] for k in keys]
             result = random.choices(keys, weights=weights, k=3)
 
-            def frame(shown: list[str | None], title="🎰 Slots", desc="Draaien..."):
+            def frame(shown: list[str | None], title="🎰 Slots", desc="⏳ Uitslag over 3️⃣"):
                 reel = " │ ".join(self.sym(k, cfg) if k else self.sym(random.choice(keys), cfg) for k in shown)
                 e = discord.Embed(title=title, description=f"## ┃ {reel} ┃\n{desc}", color=0x9B59B6)
                 e.set_author(name=ctx.author.display_name, icon_url=ctx.author.display_avatar.url)
@@ -342,9 +356,9 @@ class Casino(commands.Cog):
 
             msg = await ctx.send(embed=frame([None, None, None]))
             for i in range(1, 3):
-                await asyncio.sleep(0.8)
-                await msg.edit(embed=frame(result[:i] + [None] * (3 - i)))
-            await asyncio.sleep(0.8)
+                await asyncio.sleep(1)
+                await msg.edit(embed=frame(result[:i] + [None] * (3 - i), desc=f"⏳ Uitslag over {COUNTDOWN[i]}"))
+            await asyncio.sleep(1)
 
             a, b, c = result
             if a == b == c:
@@ -415,8 +429,7 @@ class Casino(commands.Cog):
             return
         cfg = await self.cfg(ctx.guild.id)
         try:
-            msg = await ctx.send(embed=embed("🪙 De munt draait...", title="Kop of munt"))
-            await asyncio.sleep(1.2)
+            msg = await self.countdown(ctx, "🪙 Kop of munt", f"De munt draait… jij koos **{mapping[choice]}**")
             outcome = random.choice(["kop", "munt"])
             won = outcome == mapping[choice]
             payout = int(amount * 1.95) if won else 0
@@ -445,8 +458,7 @@ class Casino(commands.Cog):
             return
         cfg = await self.cfg(ctx.guild.id)
         try:
-            msg = await ctx.send(embed=embed("🎡 Het balletje rolt...", title="Roulette"))
-            await asyncio.sleep(1.5)
+            msg = await self.countdown(ctx, "🎡 Roulette", f"Het balletje rolt… jij zette op **{bet_on}**")
             n = random.randint(0, 36)
             color = "groen" if n == 0 else ("rood" if n in RED else "zwart")
             dot = {"groen": "🟢", "rood": "🔴", "zwart": "⚫"}[color]
