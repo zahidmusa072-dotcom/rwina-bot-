@@ -25,6 +25,7 @@ COGS = [
     "cogs.voicemaster",
     "cogs.whisper",
     "cogs.ai",
+    "cogs.casino",
 ]
 
 

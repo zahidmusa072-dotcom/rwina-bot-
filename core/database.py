@@ -89,10 +89,22 @@ DEFAULT_SETTINGS: dict[str, Any] = {
         "default_limit": 0,
     },
     "giveaway": {"manager_role": None},
+    "casino": {
+        "enabled": True,
+        "currency": "munten",
+        "emoji": "🪙",
+        "start_balance": 1000,
+        "daily": 500,
+        "work_min": 50,
+        "work_max": 250,
+        "max_bet": 0,  # 0 = geen limiet
+        "channels": [],  # leeg = overal
+        "emojis": {},  # eigen server-emoji per symbool, bv. {"cherry": "<:cherry:123>"}
+    },
     "ai": {
         "enabled": True,
         "channels": [],  # kanalen waar de bot vrij meepraat
-        "chance": 3,  # % kans dat hij uit zichzelf meepraat in die kanalen
+        "chance": 1,  # % kans dat hij uit zichzelf meepraat in die kanalen
         "persona": "",
         "style_notes": "",
     },
@@ -135,6 +147,14 @@ CREATE TABLE IF NOT EXISTS staff_history (
 CREATE TABLE IF NOT EXISTS vm_channels (
     channel_id INTEGER PRIMARY KEY,
     guild_id INTEGER, owner_id INTEGER
+);
+CREATE TABLE IF NOT EXISTS economy (
+    guild_id INTEGER, user_id INTEGER,
+    balance INTEGER DEFAULT 0,
+    last_daily INTEGER DEFAULT 0, streak INTEGER DEFAULT 0,
+    last_work INTEGER DEFAULT 0,
+    won INTEGER DEFAULT 0, lost INTEGER DEFAULT 0, games INTEGER DEFAULT 0,
+    PRIMARY KEY (guild_id, user_id)
 );
 CREATE TABLE IF NOT EXISTS jailed (
     guild_id INTEGER, user_id INTEGER, roles TEXT,

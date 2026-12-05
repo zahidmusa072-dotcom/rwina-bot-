@@ -13,7 +13,9 @@ from core.utils import embed, err, ok
 
 # Modellen die server-side refusal fallbacks ondersteunen
 FALLBACK_MODELS = {"claude-opus-5-5", "claude-opus-5", "claude-sonnet-5-5", "claude-fable-5-1", "claude-fable-5-2"}
-LEARN_EVERY = 150  # na zoveel geobserveerde berichten de stijl-notities bijwerken
+LEARN_EVERY = 500  # na zoveel geobserveerde berichten de stijl-notities bijwerken
+TRANSCRIPT_LINES = 12  # hoeveel recente chatregels de AI meekrijgt (minder = goedkoper)
+REPLY_TOKENS = 400  # max lengte van een antwoord
 
 BASE_RULES = """Je bent {bot}, de Discord bot van de server "{guild}". Je bent een gewoon onderdeel van de community.
 
@@ -26,7 +28,7 @@ Hoe je praat:
 - Als je iets niet weet over de server, zeg dat gewoon en verwijs naar staff of een ticket.
 
 Basiskennis over de server en de bot:
-- Server: {guild} • {members} leden • eigenaar: {owner}
+- Server: {guild} • eigenaar: {owner}
 - Prefix van de bot: `{prefix}` (bijv. `{prefix}help` voor alle commands)
 - Tekstkanalen: {channels}
 - Handige commands: `{prefix}help`, `{prefix}vc` (wie zit er in call), `{prefix}chat` (activiteit), `{prefix}ticket` (tickets), `{prefix}snap/tiktok/ig <naam>` (profielen), `{prefix}gstart` (giveaways, staff), `{prefix}vm` (eigen voice kanaal), `{prefix}transcribe` (spraakbericht naar tekst).
@@ -42,15 +44,26 @@ class AIChat(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
         self.client = anthropic.AsyncAnthropic(api_key=config.ANTHROPIC_API_KEY) if config.ANTHROPIC_API_KEY else None
-        self.history: dict[int, deque] = defaultdict(lambda: deque(maxlen=40))
-        self.observed: dict[int, deque] = defaultdict(lambda: deque(maxlen=400))
+        self.history: dict[int, deque] = defaultdict(lambda: deque(maxlen=TRANSCRIPT_LINES))
+        self.observed: dict[int, deque] = defaultdict(lambda: deque(maxlen=150))
+        self.usage: dict[int, deque] = defaultdict(deque)  # tijdstippen van AI-calls per server
         self.observed_count: dict[int, int] = defaultdict(int)
         self.cooldown: dict[int, float] = {}
         self.learning: set[int] = set()
         self.locks: dict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
 
     # ---------------- API ----------------
-    async def call(self, system: str, user: str, max_tokens: int = 8000) -> str | None:
+    def within_budget(self, guild_id: int) -> bool:
+        """Max AI_MAX_PER_HOUR calls per server per uur, zodat je nooit onverwacht veel tokens verbruikt."""
+        q, now = self.usage[guild_id], time.time()
+        while q and now - q[0] > 3600:
+            q.popleft()
+        if len(q) >= config.AI_MAX_PER_HOUR:
+            return False
+        q.append(now)
+        return True
+
+    async def call(self, system: str, user: str, max_tokens: int = REPLY_TOKENS) -> str | None:
         kwargs = dict(
             model=config.AI_MODEL,
             max_tokens=max_tokens,
@@ -58,6 +71,8 @@ class AIChat(commands.Cog):
             messages=[{"role": "user", "content": user}],
             output_config={"effort": "low"},
         )
+        if config.AI_MODEL.startswith("claude-haiku"):
+            kwargs["thinking"] = {"type": "disabled"}  # geen denk-tokens voor korte chat
         if config.AI_MODEL in FALLBACK_MODELS:
             kwargs.update(betas=["server-side-fallback-2026-07-01"], fallbacks="default")
             resp = await self.client.beta.messages.create(**kwargs)
@@ -70,11 +85,10 @@ class AIChat(commands.Cog):
     async def system_prompt(self, guild: discord.Guild) -> str:
         data = await self.bot.db.get(guild.id)
         s = data["ai"]
-        channels = ", ".join(f"#{c.name}" for c in guild.text_channels[:40])
+        channels = ", ".join(f"#{c.name}" for c in guild.text_channels[:15])
         return BASE_RULES.format(
             bot=self.bot.user.display_name,
             guild=guild.name,
-            members=guild.member_count,
             owner=guild.owner.display_name if guild.owner else "onbekend",
             prefix=data["prefix"],
             channels=channels,
@@ -89,19 +103,21 @@ class AIChat(commands.Cog):
         msgs = list(self.observed[guild.id])
         if len(msgs) < 30:
             return None
+        if not self.within_budget(guild.id):
+            return None
         self.learning.add(guild.id)
         try:
             data = await self.bot.db.get(guild.id)
             old = data["ai"]["style_notes"]
-            sample = "\n".join(msgs[-300:])
+            sample = "\n".join(m[:200] for m in msgs[-150:])
             prompt = (
                 "Hieronder staan recente chatberichten uit een Discord server.\n"
                 f"Bestaande notities:\n{old or '(geen)'}\n\nBerichten:\n{sample}\n\n"
-                "Werk de notities bij zodat een bot kan meepraten alsof hij erbij hoort. Beschrijf in maximaal 200 woorden: "
+                "Werk de notities bij zodat een bot kan meepraten alsof hij erbij hoort. Beschrijf in maximaal 120 woorden: "
                 "taal en taalmix, slang en vaste uitdrukkingen, emoji-gebruik, typische berichtlengte, terugkerende onderwerpen/grappen "
                 "en de algemene vibe. Noem geen persoonlijke gegevens van individuen. Geef alleen de notities terug."
             )
-            notes = await self.call("Je analyseert de schrijfstijl van een online community.", prompt, max_tokens=4000)
+            notes = await self.call("Je analyseert de schrijfstijl van een online community.", prompt, max_tokens=600)
             if notes:
                 data["ai"]["style_notes"] = notes[:2000]
                 await self.bot.db.save(guild.id, data)
@@ -116,7 +132,7 @@ class AIChat(commands.Cog):
     async def on_message(self, message: discord.Message):
         if not message.guild or message.author.id == self.bot.user.id:
             return
-        content = message.clean_content[:500]
+        content = message.clean_content[:200]
         if not content and message.attachments:
             content = "[stuurt een bijlage]"
         if not content:
@@ -156,7 +172,11 @@ class AIChat(commands.Cog):
         if lock.locked():
             return
         async with lock:
-            transcript = "\n".join(list(self.history[message.channel.id])[-30:])
+            if not self.within_budget(message.guild.id):
+                if not joining:
+                    await message.reply("Ik heb even genoeg gepraat, probeer het later nog eens 😴", mention_author=False)
+                return
+            transcript = "\n".join(self.history[message.channel.id])
             if joining:
                 task = (
                     "Je leest mee in de chat. Als je iets leuks, grappigs of nuttigs toe te voegen hebt, stuur dan één kort bericht "

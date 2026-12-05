@@ -16,6 +16,7 @@ Alles-in-één bot met prefix `,` en een eigen web dashboard.
 | 🔊 VoiceMaster | join-to-create met het paneel uit je voorbeeld (lock, unlock, ghost, reveal, claim, disconnect, music mode, info, +/−) en `,vm` commands |
 | 🎙️ Whisper | spraakberichten → tekst (`,transcribe` of automatisch) + `,whisper @user tekst` anoniem fluisteren (staff ziet het in de mod-log) |
 | 🧠 AI chat | beantwoordt vragen, praat mee bij een mention of reply en (optioneel) uit zichzelf in gekozen kanalen. Leest mee en leert de stijl/slang van je server |
+| 🎰 Casino | virtuele munten (geen echt geld): `,slots`, `,blackjack`, `,coinflip`, `,roulette`, `,daily`, `,work`, `,bal`, `,pay`, `,baltop`. Per server instelbaar: aan/uit, kanalen, daily, max inzet, eigen emoji voor de gokkast
 | 🌐 Dashboard | login met Discord, alle modules instellen, panelen versturen, giveaways starten, staff leaderboard |
 
 ---
@@ -99,7 +100,7 @@ docker run -d --name mijnbot --env-file .env -p 8080:8080 -v $(pwd)/data:/app/da
 
 ## 3. Optioneel
 
-- **AI chat**: maak een API key aan op <https://console.anthropic.com> en zet hem als `ANTHROPIC_API_KEY`. Standaardmodel: `claude-opus-5-5` (wijzig met `AI_MODEL`). Server-side refusal fallback staat aan voor modellen die dat ondersteunen. Een AI-antwoord kost geld per bericht, dus houd de meepraat-kans laag.
+- **AI chat**: maak een API key aan op <https://console.anthropic.com> en zet hem als `ANTHROPIC_API_KEY`. Standaardmodel: `claude-haiku-5-5`, het goedkoopste model (ongeveer 25-40x goedkoper dan Opus). Wil je slimmere antwoorden, zet dan `AI_MODEL=claude-sonnet-5-5`. Zuinig ingesteld: korte antwoorden, alleen de laatste 12 chatberichten als context, geen "denk"-tokens, en max `AI_MAX_PER_HOUR` (standaard 60) antwoorden per server per uur. Meepraat-kans staat standaard op 1%.
 - **Whisper**: zet `OPENAI_API_KEY` (Whisper API), of draai lokaal met `pip install faster-whisper`.
 - **Instagram reposts**: Instagram vraagt soms om in te loggen. Exporteer dan je cookies als `cookies.txt` en zet het pad in `YTDLP_COOKIES`.
 
@@ -117,7 +118,9 @@ docker run -d --name mijnbot --env-file .env -p 8080:8080 -v $(pwd)/data:/app/da
 ,staff rank add @Trial / @Mod / @Admin   → ladder van laag naar hoog
 ,staff enable
 ,gstart 1d 1 3x nitro --role @Booster
-,ai channel #general   ,ai chance 3
+,ai channel #general   ,ai chance 1
+,casino channel #casino   ,casino daily 500   ,casino maxbet 10000
+,casino emoji cherry :jouwemoji:        → eigen plaatjes in de gokkast
 ,help                                    → alles
 ```
 

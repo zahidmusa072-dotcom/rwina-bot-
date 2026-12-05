@@ -19,6 +19,7 @@ CATEGORY_NAMES = {
     "VoiceMaster": "🔊 VoiceMaster",
     "Whisper": "🎙️ Whisper",
     "AIChat": "🧠 AI chat",
+    "Casino": "🎰 Casino",
 }
 
 

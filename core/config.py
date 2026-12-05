@@ -26,7 +26,8 @@ DASHBOARD_SECRET = os.getenv("DASHBOARD_SECRET", "change-me")
 
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
 ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY", "")
-AI_MODEL = os.getenv("AI_MODEL", "claude-opus-5-5")
+AI_MODEL = os.getenv("AI_MODEL", "claude-haiku-5-5")  # goedkoopste model; zet bv. claude-sonnet-5-5 voor slimmere antwoorden
+AI_MAX_PER_HOUR = int(os.getenv("AI_MAX_PER_HOUR", "60"))  # max AI-antwoorden per server per uur (bespaart tokens)
 WHISPER_LOCAL_MODEL = os.getenv("WHISPER_LOCAL_MODEL", "base")
 YTDLP_COOKIES = os.getenv("YTDLP_COOKIES", "")
 
